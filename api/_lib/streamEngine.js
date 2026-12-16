@@ -1,7 +1,13 @@
 /**
  * Core Stremio manifest, verified audio track inspection, Hindi ISO normalization,
- * fileIdx validation, stream ranking/deduplication, and diagnostics engine (Node.js ESM).
+ * torrent infoHash/fileIdx verification, stream ranking/deduplication, and diagnostics engine (Node.js ESM).
  */
+
+import {
+  fetchTorrentFiles,
+  probeDirectMediaAudioTracks,
+  verifyTorrentFileSelection,
+} from './mediaInspector.js';
 
 export const MANIFEST = Object.freeze({
   id: 'com.moviehub.hindi.custom',
@@ -137,6 +143,7 @@ export function extractAudioTracks(stream) {
   const tracks = [];
 
   const structuredTrackLists = [
+    Array.isArray(stream.probedAudioTracks) ? stream.probedAudioTracks : null,
     Array.isArray(stream.audioTracks) ? stream.audioTracks : null,
     Array.isArray(stream.tracks)
       ? stream.tracks.filter(
@@ -164,11 +171,17 @@ export function extractAudioTracks(stream) {
         });
       } else if (entry && typeof entry === 'object') {
         const rawLang =
-          entry.language ?? entry.lang ?? entry.iso639 ?? entry.label ?? entry.title ?? '';
+          entry.language ??
+          entry.languageCode ??
+          entry.lang ??
+          entry.iso639 ??
+          entry.label ??
+          entry.title ??
+          '';
         const languageCode = normalizeLanguageCode(String(rawLang));
         tracks.push({
           index: typeof entry.index === 'number' ? entry.index : idx,
-          rawLanguage: String(rawLang),
+          rawLanguage: String(entry.rawLanguage ?? rawLang),
           languageCode,
           label:
             typeof entry.label === 'string' && entry.label.trim()
@@ -374,8 +387,27 @@ function getResolutionSearchText(stream) {
 }
 
 /**
+ * Strips or neutralizes misleading unverified Hindi / Multi-Audio / flag claims from display text
+ * so players and UIs never display false Hindi badges when audio is non-Hindi or unverified.
+ * @param {string} text
+ * @returns {string}
+ */
+function sanitizeUnverifiedAudioClaims(text) {
+  if (typeof text !== 'string' || text.length === 0) return text;
+  return text
+    .replace(/\s*🇮🇳\s*/g, ' ')
+    .replace(
+      /(?:^|(?<=[\s.[(\-_/|]))(?:hindi(?:\s+ddp(?:\s*5\.1)?)?\s*[+\-–/]\s*eng(?:lish)?|hindi\s+ddp(?:\s*5\.1)?|dual[\s._-]*audio|multi[\s._-]*(?:audio|lang(?:uage)?)|hindi|\[hi\]|\(hi\)|हिंदी|हिन्दी)(?=$|[\s.\])\-_/|,])/gi,
+      'Audio-Unverified'
+    )
+    .replace(/(?:Audio-Unverified[\s+._/-]*){2,}/gi, 'Audio-Unverified ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/**
  * Evaluates audio language honestly:
- * - Only claims verified Hindi / Multi-Audio when structured track/language metadata confirms it.
+ * - Only claims verified Hindi / Multi-Audio when structured track/container metadata confirms it.
  * - Never uses `behaviorHints.filename` or `🇮🇳` region flag alone to claim Hindi.
  * - Missing metadata is labeled `Unknown` and kept playable.
  * - Priority: 4 = Verified Hindi, 3 = Verified Multi-Audio, 2 = Unverified Title Hint (Hindi), 1 = Unknown, 0 = Verified Non-Hindi.
@@ -393,10 +425,27 @@ function getResolutionSearchText(stream) {
  */
 export function analyzeAudioLanguage(stream) {
   const tracks = extractAudioTracks(stream);
-  const languageCodes = Array.from(
+  const rawCodes = Array.from(
     new Set(tracks.map((t) => t.languageCode).filter((c) => c && c !== 'und'))
   );
   const { selectedTrack, reason: selectionReason } = selectPreferredAudioTrack(tracks);
+
+  // Order languageCodes so the selected/preferred language (e.g. 'hi') comes first
+  const languageCodes =
+    selectedTrack && selectedTrack.languageCode !== 'und'
+      ? [
+          selectedTrack.languageCode,
+          ...rawCodes.filter((c) => c !== selectedTrack.languageCode),
+        ]
+      : rawCodes;
+
+  const normalizedTracks =
+    selectedTrack && tracks.length > 0
+      ? tracks.map((t) => ({
+          ...t,
+          isDefault: t.index === selectedTrack.index,
+        }))
+      : tracks;
 
   if (tracks.length > 0 && languageCodes.length > 0) {
     const hasVerifiedHindi = languageCodes.includes('hi');
@@ -407,8 +456,8 @@ export function analyzeAudioLanguage(stream) {
         priority: 4,
         label: 'Hindi · Multi-Audio (Verified)',
         languageCodes,
-        tracks,
-        selectedTrack,
+        tracks: normalizedTracks,
+        selectedTrack: selectedTrack ? { ...selectedTrack, isDefault: true } : null,
         selectionReason,
       };
     }
@@ -419,8 +468,8 @@ export function analyzeAudioLanguage(stream) {
         priority: 4,
         label: 'Hindi (Verified)',
         languageCodes,
-        tracks,
-        selectedTrack,
+        tracks: normalizedTracks,
+        selectedTrack: selectedTrack ? { ...selectedTrack, isDefault: true } : null,
         selectionReason,
       };
     }
@@ -431,8 +480,8 @@ export function analyzeAudioLanguage(stream) {
         priority: 3,
         label: `Multi-Audio (${languageCodes.join(', ')})`,
         languageCodes,
-        tracks,
-        selectedTrack,
+        tracks: normalizedTracks,
+        selectedTrack: selectedTrack ? { ...selectedTrack, isDefault: true } : null,
         selectionReason,
       };
     }
@@ -444,8 +493,8 @@ export function analyzeAudioLanguage(stream) {
       priority: 0,
       label: singleCode.toUpperCase(),
       languageCodes,
-      tracks,
-      selectedTrack,
+      tracks: normalizedTracks,
+      selectedTrack: selectedTrack ? { ...selectedTrack, isDefault: true } : null,
       selectionReason,
     };
   }
@@ -553,21 +602,25 @@ export function normalizeStreamUrl(rawUrl) {
 }
 
 /**
- * Evaluates a single raw upstream stream item, normalizing `fileIdx` and audio tracks,
- * preserving headers/referer/behaviorHints/externalUrl, and never fabricating Hindi labels.
+ * Evaluates a single raw upstream stream item, normalizing `fileIdx` (and verifying
+ * multi-file torrent selections when `torrentFiles` are present), exposing verified
+ * audio tracks with Hindi selected by default when present, and never claiming
+ * unverified Hindi/Multi-Audio from filenames.
  * @param {Record<string, any>} item
+ * @param {{ type?: string, id?: string }} [context]
  * @returns {{
  *   accepted: boolean,
  *   reason?: string,
  *   dedupKey?: string,
  *   score?: number,
  *   selectedFileIdx?: number | null,
+ *   fileVerification?: Record<string, any> | null,
  *   lang?: ReturnType<typeof analyzeAudioLanguage>,
  *   resInfo?: { height: number, label: string, allowed: boolean },
  *   stream?: Record<string, any>
  * }}
  */
-export function evaluateStreamItem(item) {
+export function evaluateStreamItem(item, context = {}) {
   if (!item || typeof item !== 'object') {
     return { accepted: false, reason: 'invalid_stream_object' };
   }
@@ -601,13 +654,32 @@ export function evaluateStreamItem(item) {
     return { accepted: false, reason: 'resolution_above_1080p', resInfo };
   }
 
-  const selectedFileIdx = normalizeFileIdx(item.fileIdx);
+  const rawFileIdx = normalizeFileIdx(
+    item.fileIdx ?? item.behaviorHints?.fileIdx ?? item.torrent?.fileIdx
+  );
+  let selectedFileIdx = rawFileIdx;
+  let fileVerification = item._fileVerification ?? null;
+
+  const torrentFiles = Array.isArray(item.torrentFiles)
+    ? item.torrentFiles
+    : Array.isArray(item.files)
+      ? item.files
+      : null;
+
+  if (infoHash && torrentFiles && torrentFiles.length > 0) {
+    fileVerification = verifyTorrentFileSelection(torrentFiles, rawFileIdx, context);
+    if (fileVerification.verified && fileVerification.fileIdx !== null) {
+      selectedFileIdx = fileVerification.fileIdx;
+    }
+  }
+
   const lang = analyzeAudioLanguage(item);
+  const hasVerifiedHindi = lang.verified && lang.languageCodes.includes('hi');
 
   const transportBonus = url ? 2000 : infoHash ? 1000 : 0;
   const score = lang.priority * 10000 + transportBonus + resInfo.height;
 
-  const formattedName =
+  const baseName =
     typeof item.name === 'string' && item.name.trim().length > 0
       ? item.name.trim()
       : `Movie Hub · ${resInfo.label}`;
@@ -619,9 +691,31 @@ export function evaluateStreamItem(item) {
         ? item.description.trim()
         : `${lang.label} · ${resInfo.label}`;
 
+  let finalName = baseName;
+  let finalTitle = rawTitle;
+
+  if (hasVerifiedHindi && lang.selectedTrack) {
+    finalTitle = `[Verified Audio: HI · Default Track #${lang.selectedTrack.index}] ${rawTitle}`;
+  } else if (lang.verified && lang.selectedTrack) {
+    const cleanTitle = sanitizeUnverifiedAudioClaims(rawTitle);
+    const cleanName = sanitizeUnverifiedAudioClaims(baseName);
+    finalName = cleanName || baseName;
+    finalTitle = `[Verified Audio: ${lang.selectedTrack.languageCode.toUpperCase()} · Original] ${cleanTitle}`;
+  } else if (!lang.verified && rawTitle !== `${lang.label} · ${resInfo.label}`) {
+    // Do not expose misleading unverified Hindi / Dual Audio / 🇮🇳 badges as verified Hindi
+    const hasMisleadingClaim =
+      /hindi|hin|\[hi\]|\(hi\)|dual[\s._-]*audio|multi[\s._-]*audio|🇮🇳|हिंदी|हिन्दी/i.test(
+        `${baseName} ${rawTitle}`
+      );
+    if (hasMisleadingClaim) {
+      finalName = sanitizeUnverifiedAudioClaims(baseName) || baseName;
+      finalTitle = `[Audio: Unverified] ${sanitizeUnverifiedAudioClaims(rawTitle)}`;
+    }
+  }
+
   const stremioStream = {
-    name: formattedName,
-    title: rawTitle,
+    name: finalName,
+    title: finalTitle,
   };
 
   if (typeof item.description === 'string' && item.description.trim().length > 0) {
@@ -642,9 +736,34 @@ export function evaluateStreamItem(item) {
   if (externalUrl) {
     stremioStream.externalUrl = externalUrl;
   }
-  if (item.behaviorHints && typeof item.behaviorHints === 'object') {
-    stremioStream.behaviorHints = item.behaviorHints;
+
+  const baseHints =
+    item.behaviorHints && typeof item.behaviorHints === 'object'
+      ? { ...item.behaviorHints }
+      : {};
+
+  if (fileVerification?.verified && fileVerification.selectedPath) {
+    if (!baseHints.filename) {
+      const parts = fileVerification.selectedPath.split('/');
+      baseHints.filename = parts[parts.length - 1];
+    }
+    if (!baseHints.videoSize && typeof fileVerification.selectedLength === 'number') {
+      baseHints.videoSize = fileVerification.selectedLength;
+    }
   }
+
+  if (lang.verified && lang.selectedTrack) {
+    baseHints.defaultAudioLanguage = lang.selectedTrack.languageCode;
+    baseHints.preferredAudioTrackIndex = lang.selectedTrack.index;
+    baseHints.audioTracksVerified = true;
+  } else if (Object.keys(baseHints).length > 0) {
+    baseHints.audioTracksVerified = false;
+  }
+
+  if (Object.keys(baseHints).length > 0) {
+    stremioStream.behaviorHints = baseHints;
+  }
+
   if (item.headers && typeof item.headers === 'object' && !Array.isArray(item.headers)) {
     stremioStream.headers = item.headers;
   }
@@ -654,12 +773,21 @@ export function evaluateStreamItem(item) {
   if (Array.isArray(item.subtitles) && item.subtitles.length > 0) {
     stremioStream.subtitles = item.subtitles;
   }
+
   if (lang.verified && lang.languageCodes.length > 0) {
     stremioStream.languages = lang.languageCodes;
+    stremioStream.language = lang.selectedTrack?.languageCode ?? lang.languageCodes[0];
   }
-  if (Array.isArray(item.audioTracks) && item.audioTracks.length > 0) {
+  if (lang.verified && lang.tracks.length > 0) {
     stremioStream.audioTracks = lang.tracks;
+    stremioStream.selectedAudioTrack = lang.selectedTrack;
   }
+
+  stremioStream.audioVerification = hasVerifiedHindi
+    ? 'verified_hindi'
+    : lang.verified
+      ? 'verified_non_hindi'
+      : 'unverified';
 
   const dedupKey = url
     ? `url:${url}`
@@ -672,6 +800,7 @@ export function evaluateStreamItem(item) {
     dedupKey,
     score,
     selectedFileIdx,
+    fileVerification,
     lang,
     resInfo,
     stream: stremioStream,
@@ -682,9 +811,10 @@ export function evaluateStreamItem(item) {
  * Filters streams up to 1080p, preserves playable streams without fabricating Hindi,
  * deduplicates by URL/infoHash+fileIdx/externalUrl, and ranks verified Hindi first.
  * @param {Array<Record<string, any>>} rawStreams
+ * @param {{ type?: string, id?: string }} [context]
  * @returns {Array<Record<string, any>>}
  */
-export function filterAndRankStreams(rawStreams) {
+export function filterAndRankStreams(rawStreams, context = {}) {
   if (!Array.isArray(rawStreams) || rawStreams.length === 0) {
     return [];
   }
@@ -692,7 +822,7 @@ export function filterAndRankStreams(rawStreams) {
   const byKey = new Map();
 
   for (const item of rawStreams) {
-    const result = evaluateStreamItem(item);
+    const result = evaluateStreamItem(item, context);
     if (!result.accepted || !result.dedupKey || !result.stream) continue;
 
     const existing = byKey.get(result.dedupKey);
@@ -710,21 +840,129 @@ export function filterAndRankStreams(rawStreams) {
 }
 
 /**
+ * Enriches top playable candidates with `.torrent` `infoHash`+`fileIdx` file verification
+ * and optional direct HTTP/HLS container audio probing within a strict time budget.
+ * @param {Array<Record<string, any>>} rawStreams
+ * @param {{
+ *   type?: string,
+ *   id?: string,
+ *   verifyTorrents?: boolean,
+ *   probeMediaUrls?: boolean,
+ *   maxVerifyCandidates?: number,
+ *   probeTimeoutMs?: number,
+ *   fetchImpl?: typeof fetch
+ * }} [options]
+ */
+export async function enrichStreamsWithVerification(rawStreams, options = {}) {
+  if (!Array.isArray(rawStreams) || rawStreams.length === 0) return rawStreams;
+
+  const verifyTorrents = options.verifyTorrents !== false;
+  const probeMediaUrls = options.probeMediaUrls !== false;
+  const maxVerifyCandidates = options.maxVerifyCandidates ?? 6;
+  const probeTimeoutMs = options.probeTimeoutMs ?? 2200;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+
+  if ((!verifyTorrents && !probeMediaUrls) || typeof fetchImpl !== 'function') {
+    return rawStreams;
+  }
+
+  // Prioritize streams missing fileIdx or claiming Hindi/Multi-Audio up to 1080p
+  const orderedCandidates = rawStreams
+    .filter((item) => item && typeof item === 'object' && parseResolution(item).allowed)
+    .sort((a, b) => {
+      const aMissing = a.infoHash && normalizeFileIdx(a.fileIdx) === null ? 1 : 0;
+      const bMissing = b.infoHash && normalizeFileIdx(b.fileIdx) === null ? 1 : 0;
+      if (aMissing !== bMissing) return bMissing - aMissing;
+      return analyzeAudioLanguage(b).priority - analyzeAudioLanguage(a).priority;
+    });
+
+  const torrentHashesToCheck = new Set();
+  const urlsToProbe = new Set();
+
+  for (const item of orderedCandidates) {
+    const hash =
+      typeof item?.infoHash === 'string' ? item.infoHash.trim().toLowerCase() : '';
+    if (
+      verifyTorrents &&
+      /^[a-f0-9]{40}$/.test(hash) &&
+      !Array.isArray(item.torrentFiles) &&
+      !Array.isArray(item.files) &&
+      torrentHashesToCheck.size < maxVerifyCandidates
+    ) {
+      torrentHashesToCheck.add(hash);
+    }
+
+    const url = normalizeStreamUrl(item?.url);
+    const hasStructured = extractAudioTracks(item).length > 0;
+    if (
+      probeMediaUrls &&
+      url &&
+      !hasStructured &&
+      urlsToProbe.size < maxVerifyCandidates
+    ) {
+      urlsToProbe.add(url);
+    }
+  }
+
+  const torrentFileMap = new Map();
+  const probedUrlMap = new Map();
+
+  await Promise.allSettled([
+    ...Array.from(torrentHashesToCheck).map(async (hash) => {
+      const files = await fetchTorrentFiles(hash, {
+        timeoutMs: probeTimeoutMs,
+        fetchImpl,
+      });
+      if (files) torrentFileMap.set(hash, files);
+    }),
+    ...Array.from(urlsToProbe).map(async (url) => {
+      const tracks = await probeDirectMediaAudioTracks(url, normalizeLanguageCode, {
+        timeoutMs: probeTimeoutMs,
+        fetchImpl,
+      });
+      if (tracks) probedUrlMap.set(url, tracks);
+    }),
+  ]);
+
+  return rawStreams.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const hash =
+      typeof item.infoHash === 'string' ? item.infoHash.trim().toLowerCase() : '';
+    const url = normalizeStreamUrl(item.url);
+
+    const torrentFiles = torrentFileMap.get(hash);
+    const probedTracks = url ? probedUrlMap.get(url) : undefined;
+
+    if (!torrentFiles && !probedTracks) return item;
+
+    return {
+      ...item,
+      ...(torrentFiles ? { torrentFiles } : {}),
+      ...(probedTracks ? { probedAudioTracks: probedTracks } : {}),
+    };
+  });
+}
+
+/**
  * Evaluates a single provider's raw streams for per-provider and audio-track diagnostics.
  * @param {Array<Record<string, any>>} rawStreams
+ * @param {{ type?: string, id?: string }} [context]
  */
-function analyzeProviderStreams(rawStreams) {
+function analyzeProviderStreams(rawStreams, context = {}) {
   const seenKeys = new Set();
   const rejectionReasons = {};
   const audioSample = [];
   let acceptedCount = 0;
   let rejectedCount = 0;
   let verifiedHindiCount = 0;
+  let verifiedNonHindiCount = 0;
   let unknownAudioCount = 0;
   let missingFileIdxCount = 0;
+  let verifiedFileIdxCount = 0;
+  let correctedFileIdxCount = 0;
 
   for (const item of rawStreams) {
-    const evaluation = evaluateStreamItem(item);
+    const evaluation = evaluateStreamItem(item, context);
     if (!evaluation.accepted || !evaluation.dedupKey) {
       rejectedCount++;
       const reason = evaluation.reason || 'rejected';
@@ -748,7 +986,9 @@ function analyzeProviderStreams(rawStreams) {
 
     if (evaluation.lang?.verified && evaluation.lang.languageCodes.includes('hi')) {
       verifiedHindiCount++;
-    } else if (!evaluation.lang?.verified && evaluation.lang?.label === 'Unknown') {
+    } else if (evaluation.lang?.verified) {
+      verifiedNonHindiCount++;
+    } else {
       unknownAudioCount++;
     }
 
@@ -756,17 +996,39 @@ function analyzeProviderStreams(rawStreams) {
       missingFileIdxCount++;
     }
 
+    if (evaluation.fileVerification?.verified) {
+      verifiedFileIdxCount++;
+      if (evaluation.fileVerification.corrected) {
+        correctedFileIdxCount++;
+      }
+    }
+
+    const sampleEntry = {
+      name: evaluation.stream?.name,
+      selectedFileIdx: evaluation.selectedFileIdx ?? null,
+      fileVerified: Boolean(evaluation.fileVerification?.verified),
+      fileCorrected: Boolean(evaluation.fileVerification?.corrected),
+      selectedFilePath: evaluation.fileVerification?.selectedPath ?? null,
+      filename: evaluation.stream?.behaviorHints?.filename ?? null,
+      detectedLanguageCodes: evaluation.lang?.languageCodes ?? [],
+      detectedAudioTracks: evaluation.lang?.tracks ?? [],
+      selectedAudioTrack: evaluation.lang?.selectedTrack ?? null,
+      selectionReason: evaluation.lang?.selectionReason ?? 'unknown',
+      audioVerification: evaluation.stream?.audioVerification ?? 'unverified',
+    };
+
     if (audioSample.length < 5) {
-      audioSample.push({
-        name: evaluation.stream?.name,
-        selectedFileIdx: evaluation.selectedFileIdx ?? null,
-        filename: evaluation.stream?.behaviorHints?.filename ?? null,
-        detectedLanguageCodes: evaluation.lang?.languageCodes ?? [],
-        detectedAudioTracks: evaluation.lang?.tracks ?? [],
-        selectedAudioTrack: evaluation.lang?.selectedTrack ?? null,
-        selectionReason: evaluation.lang?.selectionReason ?? 'unknown',
-        audioVerification: evaluation.lang?.verified ? 'verified' : 'unverified',
-      });
+      audioSample.push(sampleEntry);
+    } else if (
+      (sampleEntry.fileVerified || sampleEntry.audioVerification !== 'unverified') &&
+      audioSample.some((s) => !s.fileVerified && s.audioVerification === 'unverified')
+    ) {
+      const replaceIdx = audioSample.findIndex(
+        (s) => !s.fileVerified && s.audioVerification === 'unverified'
+      );
+      if (replaceIdx !== -1) {
+        audioSample[replaceIdx] = sampleEntry;
+      }
     }
   }
 
@@ -775,8 +1037,11 @@ function analyzeProviderStreams(rawStreams) {
     rejectedCount,
     rejectionReasons,
     verifiedHindiCount,
+    verifiedNonHindiCount,
     unknownAudioCount,
     missingFileIdxCount,
+    verifiedFileIdxCount,
+    correctedFileIdxCount,
     audioSample,
   };
 }
@@ -919,9 +1184,9 @@ export async function fetchStreamsFromSourceWithDiagnostics(
       }
 
       const rawStreams = payload.streams;
-      const stats = analyzeProviderStreams(rawStreams);
+      const stats = analyzeProviderStreams(rawStreams, { type, id });
       return {
-        streams: rawStreams,
+        streams: rawStreams.map((s) => ({ ...s, _provider: baseUrl })),
         diagnostic: {
           provider: baseUrl,
           ok: true,
@@ -934,8 +1199,11 @@ export async function fetchStreamsFromSourceWithDiagnostics(
           rejectedCount: stats.rejectedCount,
           rejectionReasons: stats.rejectionReasons,
           verifiedHindiCount: stats.verifiedHindiCount,
+          verifiedNonHindiCount: stats.verifiedNonHindiCount,
           unknownAudioCount: stats.unknownAudioCount,
           missingFileIdxCount: stats.missingFileIdxCount,
+          verifiedFileIdxCount: stats.verifiedFileIdxCount,
+          correctedFileIdxCount: stats.correctedFileIdxCount,
           audioSample: stats.audioSample,
         },
       };
@@ -1006,8 +1274,9 @@ export async function fetchStreamsFromSource(baseUrl, type, id, options = {}) {
 }
 
 /**
- * Concurrently queries all configured sources, applies <=1080p filtering + verified-Hindi-first ranking,
- * deduplicates, and returns Stremio `{ streams }` alongside detailed per-provider & audio-track diagnostics.
+ * Concurrently queries all configured sources, verifies `infoHash`+`fileIdx` and media audio
+ * tracks on top candidates, applies <=1080p filtering + verified-Hindi-first ranking,
+ * deduplicates, and returns Stremio `{ streams }` alongside per-provider diagnostics.
  * @param {{
  *   type: string,
  *   id: string,
@@ -1015,6 +1284,9 @@ export async function fetchStreamsFromSource(baseUrl, type, id, options = {}) {
  *   timeoutMs?: number,
  *   maxRetries?: number,
  *   retryDelayMs?: number,
+ *   verifyTorrents?: boolean,
+ *   probeMediaUrls?: boolean,
+ *   probeTimeoutMs?: number,
  *   fetchImpl?: typeof fetch
  * }} params
  * @returns {Promise<{
@@ -1039,6 +1311,9 @@ export async function resolveStreams({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxRetries = DEFAULT_MAX_RETRIES,
   retryDelayMs = 150,
+  verifyTorrents = true,
+  probeMediaUrls = true,
+  probeTimeoutMs = 2200,
   fetchImpl = globalThis.fetch,
 }) {
   const startedAt = Date.now();
@@ -1098,8 +1373,36 @@ export async function resolveStreams({
     }
   }
 
-  const streams = filterAndRankStreams(combined);
-  const rawTotal = combined.length;
+  const enriched = await enrichStreamsWithVerification(combined, {
+    type,
+    id,
+    verifyTorrents,
+    probeMediaUrls,
+    probeTimeoutMs,
+    fetchImpl,
+  });
+
+  // Update per-provider diagnostics after torrent/container verification
+  for (const diag of providers) {
+    if (!diag.ok) continue;
+    const providerStreams = enriched.filter((s) => s?._provider === diag.provider);
+    if (providerStreams.length > 0) {
+      const updatedStats = analyzeProviderStreams(providerStreams, { type, id });
+      diag.acceptedCount = updatedStats.acceptedCount;
+      diag.rejectedCount = updatedStats.rejectedCount;
+      diag.rejectionReasons = updatedStats.rejectionReasons;
+      diag.verifiedHindiCount = updatedStats.verifiedHindiCount;
+      diag.verifiedNonHindiCount = updatedStats.verifiedNonHindiCount;
+      diag.unknownAudioCount = updatedStats.unknownAudioCount;
+      diag.missingFileIdxCount = updatedStats.missingFileIdxCount;
+      diag.verifiedFileIdxCount = updatedStats.verifiedFileIdxCount;
+      diag.correctedFileIdxCount = updatedStats.correctedFileIdxCount;
+      diag.audioSample = updatedStats.audioSample;
+    }
+  }
+
+  const streams = filterAndRankStreams(enriched, { type, id });
+  const rawTotal = enriched.length;
   const acceptedTotal = streams.length;
   const rejectedTotal = Math.max(0, rawTotal - acceptedTotal);
   const allProvidersFailed = providers.length > 0 && providers.every((p) => !p.ok);

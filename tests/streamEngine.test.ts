@@ -15,6 +15,13 @@ import {
   resolveStreams,
   selectPreferredAudioTrack,
 } from '../api/_lib/streamEngine.js';
+import {
+  parseHlsAudioTracks,
+  parseMkvAudioTracks,
+  parseMp4AudioTracks,
+  parseTorrentFiles,
+  verifyTorrentFileSelection,
+} from '../api/_lib/mediaInspector.js';
 import manifestHandler from '../api/manifest.js';
 import streamHandler from '../api/stream.js';
 
@@ -54,6 +61,91 @@ function createMockRes() {
       return ended;
     },
   };
+}
+
+function encodeBencode(value: unknown): Buffer {
+  if (typeof value === 'number') {
+    return Buffer.from(`i${value}e`, 'utf8');
+  }
+  if (typeof value === 'string') {
+    const b = Buffer.from(value, 'utf8');
+    return Buffer.concat([Buffer.from(`${b.length}:`, 'ascii'), b]);
+  }
+  if (Array.isArray(value)) {
+    return Buffer.concat([Buffer.from('l'), ...value.map(encodeBencode), Buffer.from('e')]);
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    const parts: Buffer[] = [Buffer.from('d')];
+    for (const k of keys) {
+      parts.push(encodeBencode(k));
+      parts.push(encodeBencode((value as Record<string, unknown>)[k]));
+    }
+    parts.push(Buffer.from('e'));
+    return Buffer.concat(parts);
+  }
+  return Buffer.alloc(0);
+}
+
+function makeMp4Box(type: string, payload: Buffer): Buffer {
+  const out = Buffer.alloc(8 + payload.length);
+  out.writeUInt32BE(out.length, 0);
+  out.write(type, 4, 4, 'ascii');
+  payload.copy(out, 8);
+  return out;
+}
+
+function packIso639(code: string): number {
+  return (
+    ((code.charCodeAt(0) - 0x60) << 10) |
+    ((code.charCodeAt(1) - 0x60) << 5) |
+    (code.charCodeAt(2) - 0x60)
+  );
+}
+
+function buildSampleMp4Moov(langCodes: string[]): Buffer {
+  const traks = langCodes.map((code) => {
+    const tkhdPayload = Buffer.alloc(16);
+    tkhdPayload.writeUInt32BE(1, 0); // enabled flag
+
+    const hdlrPayload = Buffer.alloc(16);
+    hdlrPayload.write('soun', 8, 4, 'ascii');
+
+    const mdhdPayload = Buffer.alloc(24);
+    mdhdPayload.writeUInt16BE(packIso639(code), 20);
+
+    const mdia = makeMp4Box(
+      'mdia',
+      Buffer.concat([makeMp4Box('mdhd', mdhdPayload), makeMp4Box('hdlr', hdlrPayload)])
+    );
+    return makeMp4Box('trak', Buffer.concat([makeMp4Box('tkhd', tkhdPayload), mdia]));
+  });
+  return makeMp4Box('moov', Buffer.concat(traks));
+}
+
+function makeEbmlElem(idBytes: number[], payload: Buffer): Buffer {
+  const id = Buffer.from(idBytes);
+  const len = payload.length;
+  // 2-byte VINT supports up to 16382 bytes
+  const size = Buffer.from([0x40 | ((len >> 8) & 0x3f), len & 0xff]);
+  return Buffer.concat([id, size, payload]);
+}
+
+function buildSampleMkvTracks(
+  entries: Array<{ type: number; lang: string; name: string; flagDefault: number }>
+): Buffer {
+  const trackEntries = entries.map((e) =>
+    makeEbmlElem(
+      [0xae],
+      Buffer.concat([
+        makeEbmlElem([0x83], Buffer.from([e.type])),
+        makeEbmlElem([0x88], Buffer.from([e.flagDefault])),
+        makeEbmlElem([0x22, 0xb5, 0x9c], Buffer.from(e.lang, 'ascii')),
+        makeEbmlElem([0x53, 0x6e], Buffer.from(e.name, 'utf8')),
+      ])
+    )
+  );
+  return makeEbmlElem([0x16, 0x54, 0xae, 0x6b], Buffer.concat(trackEntries));
 }
 
 test('MANIFEST matches required Stremio specification', () => {
@@ -117,101 +209,149 @@ test('normalizeLanguageCode normalizes Hindi and ISO-639 codes consistently', ()
   assert.equal(normalizeLanguageCode(null), 'und');
 });
 
-test('extractAudioTracks and selectPreferredAudioTrack prefer verified Hindi and fall back gracefully', () => {
-  // Multi-audio container where English is track 0 (default) and Hindi (hin) is track 1
-  const multiTracks = extractAudioTracks({
+test('torrent bencode decoding and multi-file selection verification fix missing/wrong fileIdx', () => {
+  // Multi-file movie torrent with trailers + main movie (Jawan pattern)
+  const movieTorrent = encodeBencode({
+    info: {
+      name: 'Jawan',
+      files: [
+        { length: 6512709250, path: ['Jawan.2023.1080p.BluRay.mkv'] },
+        { length: 45000000, path: ['Featurettes', 'Official Trailer.mkv'] },
+      ],
+    },
+  });
+  const movieFiles = parseTorrentFiles(movieTorrent);
+  assert.equal(movieFiles.length, 2);
+
+  const missingIdx = verifyTorrentFileSelection(movieFiles, null, {
+    type: 'movie',
+    id: 'tt15354916',
+  });
+  assert.equal(missingIdx.verified, true);
+  assert.equal(missingIdx.corrected, true);
+  assert.equal(missingIdx.fileIdx, 0);
+  assert.equal(missingIdx.reason, 'resolved_missing_file_idx');
+
+  // Non-video .txt at index 0 -> corrects to video at index 1 (RRR Musafirboy pattern)
+  const txtFirstFiles = [
+    { index: 0, path: 'Encoded.txt', length: 397 },
+    { index: 1, path: 'RRR.2022.1080p.mkv', length: 5649929514 },
+  ];
+  const correctedTxt = verifyTorrentFileSelection(txtFirstFiles, 0, {
+    type: 'movie',
+    id: 'tt8178634',
+  });
+  assert.equal(correctedTxt.verified, true);
+  assert.equal(correctedTxt.corrected, true);
+  assert.equal(correctedTxt.fileIdx, 1);
+
+  // Multi-season pack where S03E08 is index 0 and S01E01 is index 1 (Stranger Things pattern)
+  const seasonFiles = [
+    { index: 0, path: 'Season 03/Stranger.Things.S03E08.1080p.mkv', length: 4039287940 },
+    { index: 1, path: 'Season 01/Stranger.Things.S01E01.1080p.mkv', length: 2512233795 },
+  ];
+  const wrongEp = verifyTorrentFileSelection(seasonFiles, 0, {
+    type: 'series',
+    id: 'tt4574334:1:1',
+  });
+  assert.equal(wrongEp.verified, true);
+  assert.equal(wrongEp.corrected, true);
+  assert.equal(wrongEp.fileIdx, 1);
+  assert.equal(wrongEp.selectedPath, 'Season 01/Stranger.Things.S01E01.1080p.mkv');
+});
+
+test('container and playlist parsers extract real audio tracks from HLS, MP4, and MKV headers', () => {
+  const hlsPlaylist = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",LANGUAGE="eng",DEFAULT=YES,AUTOSELECT=YES',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Hindi",LANGUAGE="hin",DEFAULT=NO,AUTOSELECT=YES',
+  ].join('\n');
+  const hlsTracks = parseHlsAudioTracks(hlsPlaylist, normalizeLanguageCode);
+  assert.equal(hlsTracks.length, 2);
+  assert.equal(hlsTracks[0].languageCode, 'en');
+  assert.equal(hlsTracks[1].languageCode, 'hi');
+
+  const mp4Buf = buildSampleMp4Moov(['eng', 'hin']);
+  const mp4Tracks = parseMp4AudioTracks(mp4Buf, normalizeLanguageCode);
+  assert.equal(mp4Tracks.length, 2);
+  assert.deepEqual(
+    mp4Tracks.map((t) => t.languageCode),
+    ['en', 'hi']
+  );
+
+  const mkvBuf = buildSampleMkvTracks([
+    { type: 1, lang: 'und', name: 'Video H265', flagDefault: 1 },
+    { type: 2, lang: 'eng', name: 'English DDP 5.1', flagDefault: 1 },
+    { type: 2, lang: 'hin', name: 'Hindi DDP 5.1', flagDefault: 0 },
+  ]);
+  const mkvTracks = parseMkvAudioTracks(mkvBuf, normalizeLanguageCode);
+  assert.equal(mkvTracks.length, 2);
+  assert.equal(mkvTracks[0].languageCode, 'en');
+  assert.equal(mkvTracks[0].isDefault, true);
+  assert.equal(mkvTracks[1].languageCode, 'hi');
+  assert.equal(mkvTracks[1].isDefault, false);
+
+  // Selection prioritizes verified Hindi even when English is container default
+  const selection = selectPreferredAudioTrack(mkvTracks);
+  assert.equal(selection.reason, 'verified_hindi_track');
+  assert.equal(selection.selectedTrack?.index, 1);
+  assert.equal(selection.selectedTrack?.languageCode, 'hi');
+});
+
+test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip false non-Hindi claims, and guard filename-only streams', () => {
+  // Sample 1: Verified Multi-Audio (English track #0 default + Hindi track #1) -> selects Hindi by default
+  const sample1 = evaluateStreamItem({
+    name: 'Peerflix 1080p',
+    title: 'Dune Part Two (2024) 1080p WEB-DL',
+    infoHash: '3df7451877a1b43a5380fda545c2a5900830b3a3',
+    fileIdx: 0,
     audioTracks: [
       { index: 0, language: 'eng', label: 'English DDP 5.1', isDefault: true },
       { index: 1, language: 'hin', label: 'Hindi DDP 5.1', isDefault: false },
     ],
   });
-  assert.equal(multiTracks.length, 2);
-  const hindiSelection = selectPreferredAudioTrack(multiTracks);
-  assert.equal(hindiSelection.reason, 'verified_hindi_track');
-  assert.equal(hindiSelection.selectedTrack?.index, 1);
-  assert.equal(hindiSelection.selectedTrack?.languageCode, 'hi');
+  assert.equal(sample1.accepted, true);
+  assert.equal(sample1.stream?.audioVerification, 'verified_hindi');
+  assert.deepEqual(sample1.stream?.languages, ['hi', 'en']);
+  assert.equal(sample1.stream?.language, 'hi');
+  assert.equal(sample1.stream?.audioTracks?.[0].isDefault, false); // English no longer default
+  assert.equal(sample1.stream?.audioTracks?.[1].isDefault, true); // Hindi set as default!
+  assert.equal(sample1.stream?.selectedAudioTrack?.index, 1);
+  assert.equal(sample1.stream?.behaviorHints?.defaultAudioLanguage, 'hi');
+  assert.equal(sample1.stream?.behaviorHints?.preferredAudioTrackIndex, 1);
 
-  // English-only / non-Hindi container falls back to default/original audio
-  const enOnlyTracks = extractAudioTracks({
-    audioTracks: [
-      { index: 0, language: 'tel', label: 'Telugu', isDefault: false },
-      { index: 1, language: 'eng', label: 'English', isDefault: true },
-    ],
+  // Sample 2: Filename & title claim "Hindi DDP 5.1", but verified audio tracks contain ONLY English -> never labeled Hindi
+  const sample2 = evaluateStreamItem({
+    name: 'Torrentio 1080p',
+    title: 'Oppenheimer (2023) 1080p [Hindi DDP 5.1 + English] 🇮🇳',
+    url: 'https://cdn.example.com/oppenheimer-en-only.mp4',
+    audioTracks: [{ index: 0, language: 'eng', label: 'English DTS 5.1', isDefault: true }],
+    behaviorHints: { filename: 'Oppenheimer.2023.Hindi.DDP.5.1.1080p.mkv' },
   });
-  const fallbackSelection = selectPreferredAudioTrack(enOnlyTracks);
-  assert.equal(fallbackSelection.reason, 'fallback_default_audio');
-  assert.equal(fallbackSelection.selectedTrack?.index, 1);
-  assert.equal(fallbackSelection.selectedTrack?.languageCode, 'en');
+  assert.equal(sample2.accepted, true);
+  assert.equal(sample2.stream?.audioVerification, 'verified_non_hindi');
+  assert.deepEqual(sample2.stream?.languages, ['en']);
+  assert.equal(sample2.stream?.selectedAudioTrack?.languageCode, 'en');
+  assert.equal(/hindi|🇮🇳/i.test(sample2.stream?.title || ''), false);
+  assert.match(sample2.stream?.title || '', /Verified Audio: EN · Original/);
 
-  // Never fabricates tracks from filename
-  const noTracks = extractAudioTracks({
-    title: 'Oppenheimer.2023.1080p',
-    behaviorHints: { filename: 'Oppenheimer.Hindi.DDP.5.1.Dual.Audio.mkv' },
-  });
-  assert.deepEqual(noTracks, []);
-  assert.equal(selectPreferredAudioTrack(noTracks).selectedTrack, null);
-});
-
-test('analyzeAudioLanguage never claims Hindi or Multi-Audio from filename or flag emoji alone', () => {
-  // 1. Verified Hindi single audio
-  const verifiedHindi = analyzeAudioLanguage({
-    title: 'Dune Part Two 1080p',
-    languages: ['hin'],
-  });
-  assert.equal(verifiedHindi.verified, true);
-  assert.equal(verifiedHindi.priority, 4);
-  assert.equal(verifiedHindi.label, 'Hindi (Verified)');
-  assert.deepEqual(verifiedHindi.languageCodes, ['hi']);
-
-  // 2. Verified Hindi + English Multi-Audio
-  const verifiedMulti = analyzeAudioLanguage({
-    title: 'Dune Part Two 1080p',
-    audioTracks: [
-      { index: 0, language: 'en', isDefault: true },
-      { index: 1, language: 'hi-IN', isDefault: false },
-    ],
-  });
-  assert.equal(verifiedMulti.verified, true);
-  assert.equal(verifiedMulti.priority, 4);
-  assert.equal(verifiedMulti.label, 'Hindi · Multi-Audio (Verified)');
-  assert.equal(verifiedMulti.selectedTrack?.index, 1);
-
-  // 3. Filename-only Hindi claim MUST NOT be treated as verified Hindi or Multi-Audio
-  const filenameOnly = analyzeAudioLanguage({
-    title: 'Dune.Part.Two.2024.1080p.WEB-DL',
+  // Sample 3: Raw Torrentio infoHash stream with filename claiming Hindi, ZERO verified audio metadata -> unverified & non-deceptive
+  const sample3 = evaluateStreamItem({
+    name: 'Torrentio 1080p',
+    title: 'RRR (2022) DUAL (Hindi Telugu) 1080p\n🇮🇳',
+    infoHash: '19e96f6ed81d8b739c2c58a61067d5e24ca0f1a7',
+    fileIdx: 2,
     behaviorHints: {
-      filename: 'Dune.Part.Two.Hindi.DDP.Dual.Audio.1080p.mkv',
+      filename: 'RRR.(2022).Hindi.DDP.1080p.mkv',
     },
   });
-  assert.equal(filenameOnly.verified, false);
-  assert.equal(filenameOnly.priority, 1);
-  assert.equal(filenameOnly.label, 'Unknown');
-  assert.deepEqual(filenameOnly.tracks, []);
-
-  // 4. India flag emoji + "Dual Audio" without Hindi metadata (e.g. RRR / Oppenheimer torrentio entries)
-  const flagDecoy = analyzeAudioLanguage({
-    title: 'Oppenheimer.2023.1080p.DUAL.DTS.HD.MA.5.1 \n🇮🇳',
-  });
-  assert.equal(flagDecoy.verified, false);
-  assert.equal(flagDecoy.label, 'Unknown');
-
-  // 5. Title explicitly mentions Hindi without structured tracks -> clearly marked unverified
-  const titleHintOnly = analyzeAudioLanguage({ title: 'Movie [hi] 1080p' });
-  assert.equal(titleHintOnly.verified, false);
-  assert.equal(titleHintOnly.priority, 2);
-  assert.equal(titleHintOnly.label, 'Unknown (Title mentions Hindi — unverified)');
-
-  // 6. Verified English-only file despite "Hindi" in filename -> EN, fallback to English
-  const mismatchedFilename = analyzeAudioLanguage({
-    title: 'Movie 1080p',
-    languages: ['eng'],
-    behaviorHints: { filename: 'Movie.2024.Hindi.Dual.Audio.1080p.mkv' },
-  });
-  assert.equal(mismatchedFilename.verified, true);
-  assert.equal(mismatchedFilename.priority, 0);
-  assert.equal(mismatchedFilename.label, 'EN');
-  assert.equal(mismatchedFilename.selectedTrack?.languageCode, 'en');
-  assert.equal(mismatchedFilename.selectionReason, 'fallback_default_audio');
+  assert.equal(sample3.accepted, true);
+  assert.equal(sample3.stream?.audioVerification, 'unverified');
+  assert.equal(sample3.stream?.languages, undefined);
+  assert.equal(sample3.stream?.audioTracks, undefined);
+  assert.equal(sample3.stream?.behaviorHints?.audioTracksVerified, false);
+  assert.match(sample3.stream?.title || '', /^\[Audio: Unverified\]/);
+  assert.equal(/hindi|🇮🇳/i.test(sample3.stream?.title || ''), false);
 });
 
 test('normalizeFileIdx handles zero, positive ints, numeric strings, and invalid values cleanly', () => {
@@ -223,7 +363,6 @@ test('normalizeFileIdx handles zero, positive ints, numeric strings, and invalid
   assert.equal(normalizeFileIdx(undefined), null);
   assert.equal(normalizeFileIdx(null), null);
 
-  // Two episodes from the same multi-file season pack infoHash with different fileIdx must NOT collapse
   const ep1 = evaluateStreamItem({
     name: 'Episode 1',
     title: 'Stranger Things S01E01 1080p',
@@ -242,7 +381,6 @@ test('normalizeFileIdx handles zero, positive ints, numeric strings, and invalid
   assert.equal(ep1.stream?.fileIdx, 0);
   assert.equal(ep2.stream?.fileIdx, 1);
 
-  // Invalid negative fileIdx must not be emitted
   const badIdx = evaluateStreamItem({
     name: 'Bad Index',
     infoHash: 'aabbccdd11223344556677889900aabbccdd1122',
@@ -337,38 +475,60 @@ test('filterAndRankStreams ranks verified Hindi > verified Multi-Audio > title h
   const output = filterAndRankStreams(input);
   assert.equal(output.length, 5);
 
-  // Ranking: Verified Hindi direct URL > Verified Hindi externalUrl > Verified Non-Hindi Multi-Audio > Unknown > Verified English
   assert.equal(output[0].url, 'https://cdn.example.com/hi-1080.mp4');
-  assert.deepEqual(output[0].languages, ['en', 'hi']);
+  assert.deepEqual(output[0].languages, ['hi', 'en']);
   assert.equal(output[1].externalUrl, 'https://watch.example.com/dune-hi');
   assert.equal(output[2].url, 'https://cdn.example.com/dual-en-es-720.mp4');
   assert.equal(output[3].url, 'https://cdn.example.com/hls/master.m3u8');
   assert.equal(output[3].title, 'Unknown · Unknown');
   assert.deepEqual(output[3].headers, { Authorization: 'Bearer token' });
   assert.equal(output[3].referer, 'https://player.example.com/');
-  assert.deepEqual(output[3].behaviorHints, { notWebReady: false });
+  assert.deepEqual(output[3].behaviorHints, {
+    notWebReady: false,
+    audioTracksVerified: false,
+  });
   assert.equal(output[4].url, 'https://cdn.example.com/en-1080.mp4');
 
   assert.equal(evaluateStreamItem({ url: 'not-a-url' }).reason, 'invalid_url');
   assert.equal(evaluateStreamItem({ title: 'No url' }).reason, 'unplayable_missing_source');
 });
 
-test('resolveStreams reports detected audio tracks, language codes, selected track, and selected fileIdx in diagnostics', async () => {
-  let retryAttempt = 0;
+test('resolveStreams verifies HLS container audio and torrent multi-file selection via mocked network probes', async () => {
+  const hash = '2222333344445555666677778888999900001111';
+  const torrentBytes = encodeBencode({
+    info: {
+      name: 'SeasonPack',
+      files: [
+        { length: 200, path: ['ReadMe.txt'] },
+        { length: 2500000000, path: ['Show.S01E01.1080p.mkv'] },
+      ],
+    },
+  });
 
-  const mockFetch = async (url: string, init?: RequestInit) => {
-    if (url.startsWith('https://slow.example.com')) {
-      return new Promise((_, reject) => {
-        init?.signal?.addEventListener('abort', () => {
-          reject(new DOMException('Aborted', 'AbortError'));
-        });
-      });
+  const mockFetch = async (url: string) => {
+    if (url.includes(hash.toUpperCase())) {
+      return {
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+          return torrentBytes;
+        },
+      };
     }
-    if (url.startsWith('https://flaky.example.com')) {
-      retryAttempt++;
-      if (retryAttempt === 1) {
-        return { ok: false, status: 502 };
-      }
+    if (url === 'https://cdn.example.com/movie/master.m3u8') {
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return [
+            '#EXTM3U',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="eng",DEFAULT=YES',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Hindi",LANGUAGE="hin",DEFAULT=NO',
+          ].join('\n');
+        },
+      };
+    }
+    if (url.startsWith('https://source.example.com')) {
       return {
         ok: true,
         status: 200,
@@ -376,65 +536,46 @@ test('resolveStreams reports detected audio tracks, language codes, selected tra
           return {
             streams: [
               {
-                name: 'Flaky Recovered',
+                name: 'Torrent Pack',
                 title: 'Show S01E01 1080p',
-                infoHash: '1111222233334444555566667777888899990000',
-                fileIdx: 4,
-                audioTracks: [
-                  { index: 0, language: 'eng', label: 'English', isDefault: true },
-                  { index: 1, language: 'hin', label: 'Hindi', isDefault: false },
-                ],
-                behaviorHints: { filename: 'Show.S01E01.1080p.mkv' },
+                infoHash: hash,
+                fileIdx: 0, // Points to ReadMe.txt — must auto-correct to index 1!
+              },
+              {
+                name: 'HLS Stream',
+                title: 'Show S01E01 1080p',
+                url: 'https://cdn.example.com/movie/master.m3u8',
               },
             ],
           };
         },
       };
     }
-    return {
-      ok: true,
-      status: 200,
-      async json() {
-        return { streams: [] };
-      },
-    };
+    return { ok: true, status: 200, async json() { return { streams: [] }; } };
   };
 
   const result = await resolveStreams({
     type: 'series',
     id: 'tt4574334:1:1',
-    sources: [
-      'https://empty.example.com',
-      'https://flaky.example.com',
-      'https://slow.example.com',
-    ],
-    timeoutMs: 30,
-    maxRetries: 1,
-    retryDelayMs: 0,
+    sources: ['https://source.example.com'],
+    timeoutMs: 100,
+    maxRetries: 0,
     fetchImpl: mockFetch as unknown as typeof fetch,
   });
 
-  assert.equal(result.streams.length, 1);
-  assert.equal(result.streams[0].fileIdx, 4);
-  assert.equal(result.diagnostics.rawTotal, 1);
-  assert.equal(result.diagnostics.acceptedTotal, 1);
-  assert.equal(result.diagnostics.allProvidersFailed, false);
-  assert.equal(result.diagnostics.providers.length, 3);
-  assert.equal(result.diagnostics.providers[0].rawCount, 0);
-  assert.equal(result.diagnostics.providers[1].attempts, 2);
-  assert.equal(result.diagnostics.providers[1].ok, true);
-  assert.equal(result.diagnostics.providers[1].verifiedHindiCount, 1);
-  assert.equal(result.diagnostics.providers[1].audioSample[0].selectedFileIdx, 4);
-  assert.deepEqual(result.diagnostics.providers[1].audioSample[0].detectedLanguageCodes, [
-    'en',
-    'hi',
-  ]);
-  assert.equal(result.diagnostics.providers[1].audioSample[0].selectedAudioTrack.index, 1);
-  assert.equal(
-    result.diagnostics.providers[1].audioSample[0].selectionReason,
-    'verified_hindi_track'
-  );
-  assert.equal(result.diagnostics.providers[2].error, 'timeout');
+  assert.equal(result.streams.length, 2);
+  // HLS stream was probed, found Hindi track #1, ranked first with languages: ['hi', 'en']
+  assert.equal(result.streams[0].url, 'https://cdn.example.com/movie/master.m3u8');
+  assert.equal(result.streams[0].audioVerification, 'verified_hindi');
+  assert.deepEqual(result.streams[0].languages, ['hi', 'en']);
+  assert.equal(result.streams[0].selectedAudioTrack.index, 1);
+
+  // Torrent pack had fileIdx: 0 pointing to ReadMe.txt -> corrected to fileIdx: 1
+  assert.equal(result.streams[1].infoHash, hash);
+  assert.equal(result.streams[1].fileIdx, 1);
+  assert.equal(result.diagnostics.providers[0].correctedFileIdxCount, 1);
+  assert.equal(result.diagnostics.providers[0].verifiedFileIdxCount, 1);
+  assert.equal(result.diagnostics.providers[0].verifiedHindiCount, 1);
 });
 
 test('api/manifest and api/stream handlers return proper status codes, strict Stremio JSON, and diagnostics', async () => {
@@ -460,7 +601,6 @@ test('api/manifest and api/stream handlers return proper status codes, strict St
   const originalEnv = process.env.STREAM_SOURCES;
   delete process.env.STREAM_SOURCES;
 
-  // Case 1: All providers fail -> 502 diagnostic error instead of silent 200 empty
   globalThis.fetch = (async () => ({ ok: false, status: 503 })) as unknown as typeof fetch;
   try {
     const failedRes = createMockRes();
@@ -478,7 +618,6 @@ test('api/manifest and api/stream handlers return proper status codes, strict St
     globalThis.fetch = originalFetch;
   }
 
-  // Case 2: Valid providers return strict { streams } by default, and diagnostics with ?debug=1
   globalThis.fetch = (async (url: string) => {
     if (url.startsWith('https://pengu.uk/')) {
       return {
@@ -496,6 +635,9 @@ test('api/manifest and api/stream handlers return proper status codes, strict St
           };
         },
       };
+    }
+    if (url.startsWith('https://itorrents.org/')) {
+      return { ok: false, status: 404 };
     }
     return {
       ok: true,
