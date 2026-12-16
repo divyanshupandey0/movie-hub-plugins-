@@ -1,8 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
-  analyzeAudioLanguage,
+  evaluateStreamItem,
   filterAndRankStreams,
-  parseResolution,
 } from '../../api/_lib/streamEngine.js';
 import {
   SAMPLE_UPSTREAM_STREAMS,
@@ -24,28 +23,44 @@ export function FilterSimulator() {
   );
 
   const evaluations = useMemo(() => {
-    const seenUrls = new Set<string>();
+    const seenKeys = new Set<string>();
     return activeInputs.map((item) => {
-      const lang = analyzeAudioLanguage(item);
-      const res = parseResolution(item);
-      let decision = 'Included';
-      let passed = true;
-
-      if (!lang.matched) {
-        passed = false;
-        decision = 'Dropped: non-Hindi / non-Multi-Audio';
-      } else if (!res.allowed) {
-        passed = false;
-        decision = `Dropped: ${res.label} exceeds 1080p ceiling`;
-      } else if (seenUrls.has(item.url)) {
-        passed = false;
-        decision = 'Deduplicated: duplicate URL';
-      } else {
-        seenUrls.add(item.url);
-        decision = `Included: ${lang.label} · ${res.label}`;
+      const result = evaluateStreamItem(item);
+      if (!result.accepted || !result.dedupKey || !result.lang || !result.resInfo) {
+        const droppedReason =
+          result.reason === 'resolution_above_1080p'
+            ? `Dropped: ${result.resInfo?.label || 'Above 1080p'} exceeds 1080p ceiling`
+            : `Dropped: ${result.reason || 'invalid stream'}`;
+        return { item, passed: false, decision: droppedReason, trackNote: null };
       }
 
-      return { item, passed, decision };
+      if (seenKeys.has(result.dedupKey)) {
+        return {
+          item,
+          passed: false,
+          decision: 'Deduplicated: duplicate stream key',
+          trackNote: null,
+        };
+      }
+
+      seenKeys.add(result.dedupKey);
+      const trackNote = result.lang.selectedTrack
+        ? `Selected track #${result.lang.selectedTrack.index} (${result.lang.selectedTrack.languageCode})`
+        : item.behaviorHints?.filename
+          ? 'Filename ignored (no structured audio tracks)'
+          : 'No structured audio metadata';
+
+      const fileIdxNote =
+        result.selectedFileIdx !== null && result.selectedFileIdx !== undefined
+          ? ` · fileIdx=${result.selectedFileIdx}`
+          : '';
+
+      return {
+        item,
+        passed: true,
+        decision: `Included: ${result.lang.label} · ${result.resInfo.label}`,
+        trackNote: `${trackNote}${fileIdxNote}`,
+      };
     });
   }, [activeInputs]);
 
@@ -75,17 +90,16 @@ export function FilterSimulator() {
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-              Hindi &amp; 1080p Filter Pipeline
+              Verified Hindi &amp; 1080p Filter Pipeline
             </h2>
             <p className="mt-1 text-sm text-slate-600">
               Interactive verification of{' '}
               <code className="font-mono text-xs text-slate-900">
                 filterAndRankStreams()
               </code>{' '}
-              filtering <code className="font-mono text-xs">[hi]</code>,{' '}
-              <code className="font-mono text-xs">Hindi</code>, and{' '}
-              <code className="font-mono text-xs">Dual Audio</code> up to 1080p with URL
-              deduplication.
+              auto-selecting verified <code className="font-mono text-xs">hi/hin</code>{' '}
+              tracks, ignoring filename-only Hindi claims, validating{' '}
+              <code className="font-mono text-xs">fileIdx</code>, and enforcing 1080p max.
             </p>
           </div>
           <button
@@ -141,9 +155,16 @@ export function FilterSimulator() {
                         {!enabled ? (
                           <span className="text-slate-500">Excluded by toggle</span>
                         ) : evalRow?.passed ? (
-                          <span className="font-medium text-emerald-700">
-                            {evalRow.decision}
-                          </span>
+                          <div>
+                            <span className="font-medium text-emerald-700">
+                              {evalRow.decision}
+                            </span>
+                            {evalRow.trackNote && (
+                              <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+                                {evalRow.trackNote}
+                              </p>
+                            )}
+                          </div>
                         ) : (
                           <span className="font-medium text-amber-700">
                             {evalRow?.decision}

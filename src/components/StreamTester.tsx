@@ -8,12 +8,26 @@ interface StreamResponseItem {
   url: string;
 }
 
+interface ProviderDiagnostic {
+  provider: string;
+  ok: boolean;
+  status: number | null;
+  error: string | null;
+  responseTimeMs: number;
+  rawCount: number;
+  acceptedCount: number;
+  rejectedCount: number;
+  verifiedHindiCount?: number;
+  missingFileIdxCount?: number;
+}
+
 interface QueryResult {
   endpoint: string;
   status: number;
   cors: string;
   durationMs: number;
   streams: StreamResponseItem[];
+  providers?: ProviderDiagnostic[];
   rawJson: string;
 }
 
@@ -26,6 +40,7 @@ const PRESETS = [
 export function StreamTester() {
   const [mediaType, setMediaType] = useState<'movie' | 'series'>('movie');
   const [imdbId, setImdbId] = useState<string>('tt15239678');
+  const [includeDiagnostics, setIncludeDiagnostics] = useState<boolean>(true);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [result, setResult] = useState<QueryResult | null>(null);
@@ -44,7 +59,8 @@ export function StreamTester() {
 
     setValidationError(null);
     setLoading(true);
-    const endpoint = `/stream/${nextType}/${encodeURIComponent(check.id)}.json`;
+    const baseEndpoint = `/stream/${nextType}/${encodeURIComponent(check.id)}.json`;
+    const endpoint = includeDiagnostics ? `${baseEndpoint}?debug=1` : baseEndpoint;
     const started = performance.now();
 
     try {
@@ -53,13 +69,17 @@ export function StreamTester() {
       const cors = response.headers.get('access-control-allow-origin') || 'none';
       const data = await response.json();
       const streams = Array.isArray(data?.streams) ? data.streams : [];
+      const providers = Array.isArray(data?.diagnostics?.providers)
+        ? data.diagnostics.providers
+        : undefined;
       setResult({
-        endpoint,
+        endpoint: baseEndpoint,
         status: response.status,
         cors,
         durationMs,
         streams,
-        rawJson: JSON.stringify(data, null, 2),
+        providers,
+        rawJson: JSON.stringify({ streams }, null, 2),
       });
     } catch (err) {
       setValidationError(
@@ -193,6 +213,16 @@ export function StreamTester() {
               </div>
             </div>
 
+            <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeDiagnostics}
+                onChange={(e) => setIncludeDiagnostics(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-orange-700 focus:ring-orange-700"
+              />
+              <span>Include per-provider diagnostics (?debug=1)</span>
+            </label>
+
             <button
               type="submit"
               disabled={loading}
@@ -230,12 +260,46 @@ export function StreamTester() {
                 </div>
               </div>
 
+              {result.providers && result.providers.length > 0 && (
+                <div className="mt-4 overflow-x-auto border-b border-slate-200 pb-4">
+                  <table className="w-full text-left text-xs">
+                    <thead className="text-slate-500">
+                      <tr>
+                        <th scope="col" className="pb-2 pr-3 font-medium">Provider</th>
+                        <th scope="col" className="pb-2 pr-3 font-medium">Status</th>
+                        <th scope="col" className="pb-2 pr-3 font-medium text-right">Time</th>
+                        <th scope="col" className="pb-2 pr-3 font-medium text-right">Raw</th>
+                        <th scope="col" className="pb-2 pr-3 font-medium text-right">Kept</th>
+                        <th scope="col" className="pb-2 font-medium text-right">Verified HI</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                      {result.providers.map((p) => (
+                        <tr key={p.provider}>
+                          <td className="py-1.5 pr-3 text-slate-900">{p.provider}</td>
+                          <td className={`py-1.5 pr-3 ${p.ok ? 'text-emerald-700' : 'text-red-700'}`}>
+                            {p.ok ? `HTTP ${p.status}` : p.error || `HTTP ${p.status ?? 'ERR'}`}
+                          </td>
+                          <td className="py-1.5 pr-3 text-right text-slate-600">
+                            {p.responseTimeMs} ms
+                          </td>
+                          <td className="py-1.5 pr-3 text-right text-slate-600">{p.rawCount}</td>
+                          <td className="py-1.5 pr-3 text-right text-slate-900">{p.acceptedCount}</td>
+                          <td className="py-1.5 text-right text-slate-700">
+                            {p.verifiedHindiCount ?? 0}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
               {result.streams.length === 0 ? (
                 <div className="mt-4">
                   <p className="text-xs leading-relaxed text-slate-600">
-                    No Hindi or Multi-Audio streams up to 1080p were returned for
-                    this title from the active upstream sources (or upstream
-                    requests timed out). Override{' '}
+                    No streams up to 1080p were returned for this title from the
+                    active upstream sources. Override{' '}
                     <code className="font-mono text-slate-900">STREAM_SOURCES</code>{' '}
                     in environment variables to customize upstream providers.
                   </p>
