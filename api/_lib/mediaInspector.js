@@ -15,6 +15,28 @@ const NON_FEATURE_PATTERN =
 const TORRENT_CACHE = new Map();
 const MAX_TORRENT_CACHE = 200;
 
+const PEER_SCRAPE_CACHE = new Map();
+const PEER_SCRAPE_TTL_MS = 180_000;
+const MAX_PEER_SCRAPE_CACHE = 200;
+
+export const DEFAULT_PUBLIC_TRACKERS = Object.freeze([
+  'tracker:udp://tracker.opentrackr.org:1337/announce',
+  'tracker:udp://open.stealth.si:80/announce',
+  'tracker:udp://tracker.torrent.eu.org:451/announce',
+  'tracker:udp://open.demonii.com:1337/announce',
+  'tracker:udp://exodus.desync.com:6969/announce',
+  'tracker:udp://explodie.org:6969/announce',
+]);
+
+const DEFAULT_UDP_SCRAPE_TRACKERS = Object.freeze([
+  { host: 'tracker.opentrackr.org', port: 1337 },
+  { host: 'tracker.torrent.eu.org', port: 451 },
+  { host: 'open.demonii.com', port: 1337 },
+]);
+
+const isNodeRuntime =
+  typeof process !== 'undefined' && Boolean(process.versions?.node);
+
 /**
  * Decodes a Bencode buffer into primitives, Buffers, Arrays, and plain Objects.
  * @param {Uint8Array} buf
@@ -651,4 +673,282 @@ export async function probeDirectMediaAudioTracks(url, normalizeLang, options = 
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Ensures every torrent stream has Stremio-compatible tracker `sources` and `dht:<infoHash>`
+ * even when upstream addons (e.g., Torrentio/itorrents) omit `sources` / `announce-list`.
+ * @param {string} infoHash
+ * @param {unknown} [existingSources]
+ * @returns {string[]}
+ */
+export function buildTorrentSources(infoHash, existingSources) {
+  const normalizedHash =
+    typeof infoHash === 'string' ? infoHash.trim().toLowerCase() : '';
+  const unique = new Set();
+
+  if (Array.isArray(existingSources)) {
+    for (const src of existingSources) {
+      if (typeof src !== 'string') continue;
+      const trimmed = src.trim();
+      if (!trimmed) continue;
+      if (
+        trimmed.startsWith('tracker:') ||
+        trimmed.startsWith('dht:') ||
+        /^https?:\/\//i.test(trimmed) ||
+        /^udp:\/\//i.test(trimmed)
+      ) {
+        unique.add(
+          trimmed.startsWith('udp://') || trimmed.startsWith('http')
+            ? `tracker:${trimmed}`
+            : trimmed
+        );
+      }
+    }
+  }
+
+  for (const tracker of DEFAULT_PUBLIC_TRACKERS) {
+    unique.add(tracker);
+  }
+
+  if (/^[a-f0-9]{40}$/.test(normalizedHash)) {
+    unique.add(`dht:${normalizedHash}`);
+  }
+
+  return Array.from(unique);
+}
+
+/**
+ * Extracts reported seeder count from upstream stream fields, title, or description.
+ * Returns `null` if no seeder count is present.
+ * @param {Record<string, any>} stream
+ * @returns {number | null}
+ */
+export function parseStreamSeeders(stream) {
+  if (!stream || typeof stream !== 'object') return null;
+
+  for (const candidate of [stream.seeders, stream.seeds, stream._seeders]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+      return Math.floor(candidate);
+    }
+    if (typeof candidate === 'string' && /^\d+$/.test(candidate.trim())) {
+      return Number.parseInt(candidate.trim(), 10);
+    }
+  }
+
+  const text = [stream.description, stream.title, stream.name]
+    .filter((v) => typeof v === 'string' && v.length > 0)
+    .join('\n');
+
+  if (!text) return null;
+
+  const emojiMatch = text.match(/👤\s*(\d+)/);
+  if (emojiMatch) {
+    return Number.parseInt(emojiMatch[1], 10);
+  }
+
+  const labelMatch = text.match(/(?:seeders?|seeds?)\s*[:\-]?\s*(\d+)/i);
+  if (labelMatch) {
+    return Number.parseInt(labelMatch[1], 10);
+  }
+
+  return null;
+}
+
+/**
+ * Performs a BEP-15 UDP tracker connect + multi-hash scrape (up to 74 hashes in one packet).
+ * @param {string} host
+ * @param {number} port
+ * @param {string[]} infoHashes
+ * @param {number} timeoutMs
+ * @param {any} dgramMod
+ * @returns {Promise<Map<string, { tracker: string, seeders: number, completed: number, leechers: number }>>}
+ */
+function scrapeBatchUdpTracker(host, port, infoHashes, timeoutMs, dgramMod) {
+  const empty = new Map();
+  if (!Array.isArray(infoHashes) || infoHashes.length === 0) {
+    return Promise.resolve(empty);
+  }
+  const chunk = infoHashes.slice(0, 74);
+
+  return new Promise((resolve) => {
+    let socket;
+    let settled = false;
+    const txConnect = (Math.random() * 0xffffffff) >>> 0;
+    const txScrape = (Math.random() * 0xffffffff) >>> 0;
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket?.close();
+      } catch {
+        // Ignore close errors
+      }
+      resolve(value);
+    };
+
+    const timer = setTimeout(() => finish(empty), timeoutMs);
+
+    try {
+      socket = dgramMod.createSocket('udp4');
+      socket.on('error', () => finish(empty));
+
+      socket.on('message', (msg) => {
+        if (!Buffer.isBuffer(msg) || msg.length < 8) return;
+        const action = msg.readUInt32BE(0);
+        const rxTx = msg.readUInt32BE(4);
+
+        // Connect response (action=0) -> send batch scrape request (action=2)
+        if (action === 0 && rxTx === txConnect && msg.length >= 16) {
+          const connectionId = msg.subarray(8, 16);
+          const req = Buffer.alloc(16 + chunk.length * 20);
+          connectionId.copy(req, 0);
+          req.writeUInt32BE(2, 8); // action = scrape
+          req.writeUInt32BE(txScrape, 12);
+          chunk.forEach((hex, idx) => {
+            Buffer.from(hex, 'hex').copy(req, 16 + idx * 20);
+          });
+          socket.send(req, port, host, (err) => {
+            if (err) finish(empty);
+          });
+          return;
+        }
+
+        // Batch scrape response (action=2) -> 12 bytes per infoHash
+        if (action === 2 && rxTx === txScrape && msg.length >= 20) {
+          const out = new Map();
+          const maxItems = Math.min(chunk.length, Math.floor((msg.length - 8) / 12));
+          for (let i = 0; i < maxItems; i++) {
+            const offset = 8 + i * 12;
+            const seeders = msg.readUInt32BE(offset);
+            const completed = msg.readUInt32BE(offset + 4);
+            const leechers = msg.readUInt32BE(offset + 8);
+            out.set(chunk[i], {
+              tracker: `udp://${host}:${port}`,
+              seeders,
+              completed,
+              leechers,
+            });
+          }
+          finish(out);
+        }
+      });
+
+      const connectReq = Buffer.alloc(16);
+      connectReq.writeBigUInt64BE(0x41727101980n, 0); // BEP-15 magic protocol_id
+      connectReq.writeUInt32BE(0, 8); // action = connect
+      connectReq.writeUInt32BE(txConnect, 12);
+
+      socket.send(connectReq, port, host, (err) => {
+        if (err) finish(empty);
+      });
+    } catch {
+      finish(empty);
+    }
+  });
+}
+
+/**
+ * Batch-checks real live peer/seeder availability across public UDP trackers in ONE round-trip per tracker.
+ * @param {string[]} infoHashes
+ * @param {{ timeoutMs?: number, trackers?: ReadonlyArray<{ host: string, port: number }> }} [options]
+ * @returns {Promise<Map<string, { ok: boolean, seeders: number, leechers: number, completed: number, tracker: string | null }>>}
+ */
+export async function scrapeTorrentPeersBatchUdp(infoHashes, options = {}) {
+  const results = new Map();
+  if (!isNodeRuntime || !Array.isArray(infoHashes) || infoHashes.length === 0) {
+    return results;
+  }
+
+  const normalizedUnique = [];
+  const seen = new Set();
+  const now = Date.now();
+
+  for (const h of infoHashes) {
+    if (typeof h !== 'string') continue;
+    const norm = h.trim().toLowerCase();
+    if (!/^[a-f0-9]{40}$/.test(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+
+    const cached = PEER_SCRAPE_CACHE.get(norm);
+    if (cached && now - cached.storedAt <= PEER_SCRAPE_TTL_MS) {
+      results.set(norm, cached.result);
+    } else {
+      normalizedUnique.push(norm);
+    }
+  }
+
+  if (normalizedUnique.length === 0) {
+    return results;
+  }
+
+  let dgramMod;
+  try {
+    dgramMod = await import(/* @vite-ignore */ 'node:dgram');
+  } catch {
+    return results;
+  }
+
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+      ? options.timeoutMs
+      : 950;
+  const trackers = Array.isArray(options.trackers) && options.trackers.length > 0
+    ? options.trackers
+    : DEFAULT_UDP_SCRAPE_TRACKERS.slice(0, 2);
+
+  try {
+    const settledMaps = await Promise.all(
+      trackers.map((t) =>
+        scrapeBatchUdpTracker(t.host, t.port, normalizedUnique, timeoutMs, dgramMod)
+      )
+    );
+
+    for (const hash of normalizedUnique) {
+      let best = null;
+      for (const map of settledMaps) {
+        const entry = map.get(hash);
+        if (!entry) continue;
+        if (!best || entry.seeders > best.seeders) {
+          best = entry;
+        }
+      }
+
+      if (best) {
+        const peerResult = {
+          ok: true,
+          seeders: best.seeders,
+          leechers: best.leechers,
+          completed: best.completed,
+          tracker: best.tracker,
+        };
+        if (PEER_SCRAPE_CACHE.size >= MAX_PEER_SCRAPE_CACHE) {
+          const oldest = PEER_SCRAPE_CACHE.keys().next().value;
+          if (oldest) PEER_SCRAPE_CACHE.delete(oldest);
+        }
+        PEER_SCRAPE_CACHE.set(hash, { storedAt: Date.now(), result: peerResult });
+        results.set(hash, peerResult);
+      }
+    }
+
+    return results;
+  } catch {
+    return results;
+  }
+}
+
+/**
+ * Checks real live peer/seeder availability for a single `infoHash` via BEP-15 UDP scrape.
+ * Safe no-op (`null`) in browser bundles or when UDP sockets are unavailable.
+ * @param {string} infoHash
+ * @param {{ timeoutMs?: number, trackers?: ReadonlyArray<{ host: string, port: number }> }} [options]
+ * @returns {Promise<{ ok: boolean, seeders: number, leechers: number, completed: number, tracker: string | null } | null>}
+ */
+export async function scrapeTorrentPeersUdp(infoHash, options = {}) {
+  if (typeof infoHash !== 'string') return null;
+  const norm = infoHash.trim().toLowerCase();
+  const map = await scrapeTorrentPeersBatchUdp([norm], options);
+  return map.get(norm) ?? null;
 }

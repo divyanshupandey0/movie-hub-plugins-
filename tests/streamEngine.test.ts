@@ -4,6 +4,7 @@ import {
   DEFAULT_STREAM_SOURCES,
   MANIFEST,
   analyzeAudioLanguage,
+  clearStreamCache,
   evaluateStreamItem,
   extractAudioTracks,
   filterAndRankStreams,
@@ -16,9 +17,11 @@ import {
   selectPreferredAudioTrack,
 } from '../api/_lib/streamEngine.js';
 import {
+  buildTorrentSources,
   parseHlsAudioTracks,
   parseMkvAudioTracks,
   parseMp4AudioTracks,
+  parseStreamSeeders,
   parseTorrentFiles,
   verifyTorrentFileSelection,
 } from '../api/_lib/mediaInspector.js';
@@ -184,9 +187,9 @@ test('parseStreamRequest validates query params and URL pathname fallback', () =
   assert.equal(parseStreamRequest({ type: 'movie', id: 'kitsu:123' }).valid, false);
 });
 
-test('parseConfiguredSources extracts valid unique HTTP(S) URLs and falls back to defaults', () => {
+test('parseConfiguredSources extracts valid unique HTTP(S) URLs, strips /manifest.json, and falls back to defaults', () => {
   const parsed = parseConfiguredSources(
-    'https://one.example.com/, http://two.example.com , ftp://bad.example.com, https://one.example.com'
+    'https://one.example.com/manifest.json, HTTPS://ONE.EXAMPLE.COM/ , http://two.example.com , ftp://bad.example.com, https://one.example.com'
   );
   assert.deepEqual(parsed, ['https://one.example.com', 'http://two.example.com']);
 
@@ -298,7 +301,7 @@ test('container and playlist parsers extract real audio tracks from HLS, MP4, an
   assert.equal(selection.selectedTrack?.languageCode, 'hi');
 });
 
-test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip false non-Hindi claims, and guard filename-only streams', () => {
+test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip false non-Hindi claims, emit strict Stremio keys, and guard filename-only streams', () => {
   // Sample 1: Verified Multi-Audio (English track #0 default + Hindi track #1) -> selects Hindi by default
   const sample1 = evaluateStreamItem({
     name: 'Peerflix 1080p',
@@ -311,14 +314,20 @@ test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip fals
     ],
   });
   assert.equal(sample1.accepted, true);
-  assert.equal(sample1.stream?.audioVerification, 'verified_hindi');
+  assert.equal(sample1.audioVerification, 'verified_hindi');
   assert.deepEqual(sample1.stream?.languages, ['hi', 'en']);
-  assert.equal(sample1.stream?.language, 'hi');
-  assert.equal(sample1.stream?.audioTracks?.[0].isDefault, false); // English no longer default
-  assert.equal(sample1.stream?.audioTracks?.[1].isDefault, true); // Hindi set as default!
-  assert.equal(sample1.stream?.selectedAudioTrack?.index, 1);
-  assert.equal(sample1.stream?.behaviorHints?.defaultAudioLanguage, 'hi');
-  assert.equal(sample1.stream?.behaviorHints?.preferredAudioTrackIndex, 1);
+  assert.equal(sample1.lang?.tracks?.[0].isDefault, false); // English no longer default
+  assert.equal(sample1.lang?.tracks?.[1].isDefault, true); // Hindi set as default!
+  assert.equal(sample1.lang?.selectedTrack?.index, 1);
+  // Strict Stremio-spec compliance: no custom audioTracks / audioVerification / non-standard behaviorHints keys on wire stream
+  assert.equal('audioVerification' in (sample1.stream ?? {}), false);
+  assert.equal('audioTracks' in (sample1.stream ?? {}), false);
+  assert.equal('selectedAudioTrack' in (sample1.stream ?? {}), false);
+  assert.equal('defaultAudioLanguage' in (sample1.stream?.behaviorHints ?? {}), false);
+  // Guarantees fallback filename + public trackers for torrent playback
+  assert.ok(sample1.stream?.behaviorHints?.filename?.endsWith('.mkv'));
+  assert.ok(Array.isArray(sample1.stream?.sources) && sample1.stream.sources.length >= 6);
+  assert.ok(sample1.stream?.sources?.includes('dht:3df7451877a1b43a5380fda545c2a5900830b3a3'));
 
   // Sample 2: Filename & title claim "Hindi DDP 5.1", but verified audio tracks contain ONLY English -> never labeled Hindi
   const sample2 = evaluateStreamItem({
@@ -329,9 +338,9 @@ test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip fals
     behaviorHints: { filename: 'Oppenheimer.2023.Hindi.DDP.5.1.1080p.mkv' },
   });
   assert.equal(sample2.accepted, true);
-  assert.equal(sample2.stream?.audioVerification, 'verified_non_hindi');
+  assert.equal(sample2.audioVerification, 'verified_non_hindi');
   assert.deepEqual(sample2.stream?.languages, ['en']);
-  assert.equal(sample2.stream?.selectedAudioTrack?.languageCode, 'en');
+  assert.equal(sample2.lang?.selectedTrack?.languageCode, 'en');
   assert.equal(/hindi|🇮🇳/i.test(sample2.stream?.title || ''), false);
   assert.match(sample2.stream?.title || '', /Verified Audio: EN · Original/);
 
@@ -346,12 +355,11 @@ test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip fals
     },
   });
   assert.equal(sample3.accepted, true);
-  assert.equal(sample3.stream?.audioVerification, 'unverified');
+  assert.equal(sample3.audioVerification, 'unverified');
   assert.equal(sample3.stream?.languages, undefined);
-  assert.equal(sample3.stream?.audioTracks, undefined);
-  assert.equal(sample3.stream?.behaviorHints?.audioTracksVerified, false);
+  assert.equal('audioTracksVerified' in (sample3.stream?.behaviorHints ?? {}), false);
   assert.match(sample3.stream?.title || '', /^\[Audio: Unverified\]/);
-  assert.equal(/hindi|🇮🇳/i.test(sample3.stream?.title || ''), false);
+  assert.equal(/hindi|🇮🇳|Audio-Unverified/i.test(sample3.stream?.title || ''), false);
 });
 
 test('normalizeFileIdx handles zero, positive ints, numeric strings, and invalid values cleanly', () => {
@@ -485,12 +493,65 @@ test('filterAndRankStreams ranks verified Hindi > verified Multi-Audio > title h
   assert.equal(output[3].referer, 'https://player.example.com/');
   assert.deepEqual(output[3].behaviorHints, {
     notWebReady: false,
-    audioTracksVerified: false,
+    proxyHeaders: {
+      request: {
+        Authorization: 'Bearer token',
+        Referer: 'https://player.example.com/',
+      },
+    },
   });
   assert.equal(output[4].url, 'https://cdn.example.com/en-1080.mp4');
 
   assert.equal(evaluateStreamItem({ url: 'not-a-url' }).reason, 'invalid_url');
   assert.equal(evaluateStreamItem({ title: 'No url' }).reason, 'unplayable_missing_source');
+});
+
+test('buildTorrentSources, parseStreamSeeders, and 0-seeder demotion prevent dead torrent playback failures', () => {
+  const hash = 'a58e4de5c1db019b31a30bb73e226fd99e8af0a5';
+  const sources = buildTorrentSources(hash, ['tracker:udp://custom.tracker:1337/announce']);
+  assert.ok(sources.includes('tracker:udp://custom.tracker:1337/announce'));
+  assert.ok(sources.includes('tracker:udp://tracker.opentrackr.org:1337/announce'));
+  assert.ok(sources.includes(`dht:${hash}`));
+
+  assert.equal(parseStreamSeeders({ title: 'Show S01E01 1080p\n👤 115 💾 2.34 GB' }), 115);
+  assert.equal(parseStreamSeeders({ description: 'Seeders: 0' }), 0);
+  assert.equal(parseStreamSeeders({ title: 'No peer count' }), null);
+
+  // Dead 0-live-seeder torrent claiming Hindi/Spanish MUST rank below healthy 115-seeder torrent
+  const ranked = filterAndRankStreams([
+    {
+      name: 'Torrentio 1080p',
+      title: 'Stranger.Things.S01E01.Hindi.1080p.mkv\n👤 0 💾 2.5 GB',
+      infoHash: hash,
+      fileIdx: 0,
+      _liveSeeders: 0,
+    },
+    {
+      name: 'Torrentio 1080p',
+      title: 'Stranger.Things.S01E01.1080p.BluRay.x264-SHORTBREHD\n👤 115 💾 2.34 GB',
+      infoHash: '7f4f499d35e4ee8f8df1070be4ddad4883b0e62b',
+      fileIdx: 0,
+      _liveSeeders: 115,
+    },
+  ]);
+
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].infoHash, '7f4f499d35e4ee8f8df1070be4ddad4883b0e62b');
+  assert.equal(ranked[1].infoHash, hash);
+  assert.ok(ranked[0].sources.length >= 6);
+  assert.ok(ranked[0].behaviorHints?.filename?.endsWith('.mkv'));
+
+  // Same infoHash with fileIdx: undefined folds into concrete fileIdx: 0 while distinct fileIdx: 1 stays separate
+  const dedupedPack = filterAndRankStreams([
+    { name: 'Peerflix', title: 'Episode 1 1080p', infoHash: hash },
+    { name: 'Torrentio Ep1', title: 'Episode 1 1080p', infoHash: hash, fileIdx: 0 },
+    { name: 'Torrentio Ep2', title: 'Episode 2 1080p', infoHash: hash, fileIdx: 1 },
+  ]);
+  assert.equal(dedupedPack.length, 2);
+  assert.deepEqual(
+    dedupedPack.map((s) => s.fileIdx).sort((a, b) => a - b),
+    [0, 1]
+  );
 });
 
 test('resolveStreams verifies HLS container audio and torrent multi-file selection via mocked network probes', async () => {
@@ -566,19 +627,147 @@ test('resolveStreams verifies HLS container audio and torrent multi-file selecti
   assert.equal(result.streams.length, 2);
   // HLS stream was probed, found Hindi track #1, ranked first with languages: ['hi', 'en']
   assert.equal(result.streams[0].url, 'https://cdn.example.com/movie/master.m3u8');
-  assert.equal(result.streams[0].audioVerification, 'verified_hindi');
   assert.deepEqual(result.streams[0].languages, ['hi', 'en']);
-  assert.equal(result.streams[0].selectedAudioTrack.index, 1);
+  assert.match(result.streams[0].title, /Track #1/);
 
-  // Torrent pack had fileIdx: 0 pointing to ReadMe.txt -> corrected to fileIdx: 1
+  // Torrent pack had fileIdx: 0 pointing to ReadMe.txt -> corrected to fileIdx: 1 + populated trackers
   assert.equal(result.streams[1].infoHash, hash);
   assert.equal(result.streams[1].fileIdx, 1);
+  assert.equal(result.streams[1].behaviorHints?.filename, 'Show.S01E01.1080p.mkv');
+  assert.ok(Array.isArray(result.streams[1].sources) && result.streams[1].sources.length >= 6);
   assert.equal(result.diagnostics.providers[0].correctedFileIdxCount, 1);
   assert.equal(result.diagnostics.providers[0].verifiedFileIdxCount, 1);
   assert.equal(result.diagnostics.providers[0].verifiedHindiCount, 1);
 });
 
+test('resolveStreams returns fast via soft-deadline without waiting on hung providers', async () => {
+  clearStreamCache();
+  const mockFetch = async (url: string, init?: RequestInit) => {
+    if (url.startsWith('https://hung.example.com')) {
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          streams: [
+            {
+              name: 'Fast 1080p',
+              title: 'Sample Movie 1080p',
+              url: 'https://cdn.example.com/fast-1080.mp4',
+              languages: ['hi'],
+            },
+          ],
+        };
+      },
+    };
+  };
+
+  const started = Date.now();
+  const res = await resolveStreams({
+    type: 'movie',
+    id: 'tt15239678',
+    sources: ['https://hung.example.com', 'https://fast.example.com'],
+    timeoutMs: 4000,
+    softDeadlineMs: 120,
+    softGraceMs: 80,
+    verifyTorrents: false,
+    probeMediaUrls: false,
+    fetchImpl: mockFetch as unknown as typeof fetch,
+  });
+  const elapsed = Date.now() - started;
+
+  assert.equal(res.streams.length, 1);
+  assert.ok(elapsed < 1000, `Expected soft-deadline return <1000ms, got ${elapsed}ms`);
+  assert.equal(res.diagnostics.providers[0].error, 'soft_deadline_timeout');
+  assert.equal(res.diagnostics.providers[1].ok, true);
+});
+
+test('resolveStreams coalesces duplicate simultaneous requests and serves SWR cache on repeat calls', async () => {
+  clearStreamCache();
+  let fetchCount = 0;
+
+  const mockFetch = async () => {
+    fetchCount++;
+    await new Promise((r) => setTimeout(r, 25));
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          streams: [
+            {
+              name: 'Cached Stream',
+              title: 'Movie 1080p',
+              url: 'https://cdn.example.com/movie-1080.mp4',
+              languages: ['hin', 'eng'],
+            },
+          ],
+        };
+      },
+    };
+  };
+
+  // Fire 5 simultaneous identical requests -> only 1 upstream fetch executes
+  const parallel = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      resolveStreams({
+        type: 'movie',
+        id: 'tt8178634',
+        sources: ['https://fast.example.com'],
+        useCache: true,
+        verifyTorrents: false,
+        probeMediaUrls: false,
+        fetchImpl: mockFetch as unknown as typeof fetch,
+      })
+    )
+  );
+
+  assert.equal(fetchCount, 1);
+  assert.equal(parallel[0].diagnostics.cacheStatus, 'MISS');
+  assert.equal(parallel[0].diagnostics.coalesced, false);
+  assert.equal(parallel[1].diagnostics.coalesced, true);
+
+  // Subsequent warm call hits in-memory cache immediately with 0 extra fetches
+  const warm = await resolveStreams({
+    type: 'movie',
+    id: 'tt8178634',
+    sources: ['https://fast.example.com'],
+    useCache: true,
+    verifyTorrents: false,
+    probeMediaUrls: false,
+    fetchImpl: mockFetch as unknown as typeof fetch,
+  });
+  assert.equal(fetchCount, 1);
+  assert.equal(warm.diagnostics.cacheStatus, 'HIT');
+  assert.equal(warm.streams.length, 1);
+
+  // Stale-while-revalidate window returns immediately and triggers 1 background refresh
+  await new Promise((r) => setTimeout(r, 15));
+  const stale = await resolveStreams({
+    type: 'movie',
+    id: 'tt8178634',
+    sources: ['https://fast.example.com'],
+    useCache: true,
+    cacheTtlMs: 5,
+    staleTtlMs: 5000,
+    verifyTorrents: false,
+    probeMediaUrls: false,
+    fetchImpl: mockFetch as unknown as typeof fetch,
+  });
+  assert.equal(stale.diagnostics.cacheStatus, 'STALE');
+  assert.equal(stale.streams.length, 1);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(fetchCount, 2);
+});
+
 test('api/manifest and api/stream handlers return proper status codes, strict Stremio JSON, and diagnostics', async () => {
+  clearStreamCache();
   const manifestRes = createMockRes();
   await manifestHandler({ method: 'GET' }, manifestRes);
   assert.equal(manifestRes.getStatus(), 200);
@@ -682,6 +871,21 @@ test('api/manifest and api/stream handlers return proper status codes, strict St
     assert.equal(debugBody.streams.length, 2);
     assert.equal(debugBody.diagnostics.providers.length, 3);
     assert.equal(debugBody.diagnostics.providers[1].verifiedHindiCount, 1);
+
+    // Regression guard: stale single-source STREAM_SOURCES="https://pengu.uk" preserves default ecosystem
+    process.env.STREAM_SOURCES = 'https://pengu.uk';
+    const partialEnvRes = createMockRes();
+    await streamHandler(
+      { method: 'GET', query: { type: 'movie', id: 'tt15239678', debug: '1', nocache: '1' } },
+      partialEnvRes
+    );
+    assert.equal(partialEnvRes.getStatus(), 200);
+    const partialBody = partialEnvRes.getBody() as {
+      streams: unknown[];
+      diagnostics: { providers: Array<{ provider: string }> };
+    };
+    assert.equal(partialBody.diagnostics.providers.length, 3);
+    assert.equal(partialBody.streams.length, 2);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalEnv !== undefined) {
