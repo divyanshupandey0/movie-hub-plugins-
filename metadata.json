@@ -1,0 +1,6 @@
+{
+  "name": "Movie Hub Hindi",
+  "description": "Lightweight Stremio-compatible add-on for Hindi & Multi-Audio streams up to 1080p, built with Node.js ESM for Vercel Serverless Functions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
