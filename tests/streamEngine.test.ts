@@ -462,6 +462,100 @@ test('handles Hindi-only, English-only, Hindi+English multi-audio, delimited lan
   assert.equal(ranked.length, 3);
   assert.equal(ranked[0].infoHash, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
   assert.equal(ranked[2].url, 'https://pengu.uk/signin.mp4');
+
+  // 6. Jawan unverified filename-only Hindi candidate is preserved & ranked as candidate without fabricating `languages`
+  const jawanCandidate = evaluateStreamItem({
+    name: 'Torrentio 1080p',
+    title: 'Jawan (2023) 1080p WEBRip',
+    infoHash: 'cccccccccccccccccccccccccccccccccccccccc',
+    fileIdx: 0,
+    behaviorHints: { filename: 'Jawan.2023.WebRip.1080p.x264.[Hindi].DD5.1.ESub.mkv' },
+  });
+  assert.equal(jawanCandidate.accepted, true);
+  assert.equal(jawanCandidate.audioVerification, 'unverified');
+  assert.equal(jawanCandidate.lang?.priority, 2);
+  assert.equal(jawanCandidate.lang?.selectionReason, 'unverified_filename_hint');
+  assert.equal(jawanCandidate.stream?.languages, undefined);
+  assert.match(jawanCandidate.stream?.title || '', /^\[Audio: Unverified\]/);
+
+  // 7. Filename claims Hindi ("Jawan.2023...Hindi...") when actual audio is English-only -> retained, uses EN
+  const jawanFalseHindi = evaluateStreamItem({
+    name: 'Torrentio 1080p',
+    title: 'Jawan (2023) Hindi 1080p WEBRip',
+    url: 'https://cdn.example.com/jawan-en-only.mp4',
+    audioTracks: [{ index: 0, language: 'eng', label: 'English AAC', isDefault: true }],
+    behaviorHints: { filename: 'Jawan.2023.WebRip.1080p.x264.[Hindi].DD5.1.ESub.mkv' },
+  });
+  assert.equal(jawanFalseHindi.accepted, true);
+  assert.equal(jawanFalseHindi.audioVerification, 'verified_non_hindi');
+  assert.deepEqual(jawanFalseHindi.stream?.languages, ['en']);
+  assert.equal(jawanFalseHindi.lang?.selectedTrack?.languageCode, 'en');
+  assert.equal(/hindi/i.test(jawanFalseHindi.stream?.title || ''), false);
+
+  // 8. Multi-file torrent preserves distinct fileIdx entries and resolves Episode 01 without Season prefix
+  const multiCutHash = 'dddddddddddddddddddddddddddddddddddddddd';
+  const multiCutFiles = [
+    { index: 0, path: 'Jawan.2023.Extended.Cut.HINDI.1080p.mkv', length: 3200000000 },
+    { index: 1, path: 'Jawan.2023.Theatrical.HINDI.1080p.mkv', length: 2900000000 },
+  ];
+  const cuts = filterAndRankStreams([
+    {
+      name: 'Torrentio 1080p',
+      title: 'Jawan Extended Cut',
+      infoHash: multiCutHash,
+      fileIdx: 0,
+      torrentFiles: multiCutFiles,
+    },
+    {
+      name: 'Torrentio 1080p',
+      title: 'Jawan Theatrical Cut',
+      infoHash: multiCutHash,
+      fileIdx: 1,
+      torrentFiles: multiCutFiles,
+    },
+  ]);
+  assert.equal(cuts.length, 2);
+  assert.deepEqual(
+    cuts.map((c) => c.fileIdx).sort((a, b) => a - b),
+    [0, 1]
+  );
+
+  const epOnlyPack = verifyTorrentFileSelection(
+    [
+      { index: 0, path: 'Episode 01.mkv', length: 500000000 },
+      { index: 1, path: 'Episode 02.mkv', length: 650000000 },
+    ],
+    null,
+    { type: 'series', id: 'tt6473300:1:1' }
+  );
+  assert.equal(epOnlyPack.verified, true);
+  assert.equal(epOnlyPack.fileIdx, 0);
+
+  // 9. Truncated faststart MP4 `moov` larger than Range slice still extracts parsed audio tracks
+  const fullMoov = buildSampleMp4Moov(['eng', 'hin']);
+  const truncatedMoov = Buffer.concat([fullMoov, Buffer.alloc(64)]);
+  // Inflate declared moov box size beyond buffer length to simulate large video stbl tail
+  truncatedMoov.writeUInt32BE(truncatedMoov.length + 500000, 0);
+  const parsedTruncatedMp4 = parseMp4AudioTracks(truncatedMoov, normalizeLanguageCode);
+  assert.deepEqual(
+    parsedTruncatedMp4.map((t) => t.languageCode),
+    ['en', 'hi']
+  );
+
+  // 10. .ts transport file extension is not treated as CAM/TeleSync
+  const tsEval = evaluateStreamItem({
+    name: 'Direct 1080p',
+    title: 'Jawan 1080p Stream',
+    url: 'https://cdn.example.com/jawan.ts',
+    languages: ['hi'],
+  });
+  const mp4Eval = evaluateStreamItem({
+    name: 'Direct 1080p',
+    title: 'Jawan 1080p Stream',
+    url: 'https://cdn.example.com/jawan.mp4',
+    languages: ['hi'],
+  });
+  assert.equal(tsEval.score, mp4Eval.score);
 });
 
 test('normalizeFileIdx handles zero, positive ints, numeric strings, and invalid values cleanly', () => {
@@ -997,3 +1091,184 @@ test('api/manifest and api/stream handlers return proper status codes, strict St
     }
   }
 });
+
+test('Part H matrix: regional languages (tam/tel/kan/mal), hi+en+ta track selection, and magnet vs direct fallback', () => {
+  // Regional ISO-639 normalization
+  assert.equal(normalizeLanguageCode('tam'), 'ta');
+  assert.equal(normalizeLanguageCode('Tamil'), 'ta');
+  assert.equal(normalizeLanguageCode('tel'), 'te');
+  assert.equal(normalizeLanguageCode('Telugu'), 'te');
+  assert.equal(normalizeLanguageCode('kan'), 'kn');
+  assert.equal(normalizeLanguageCode('Kannada'), 'kn');
+  assert.equal(normalizeLanguageCode('mal'), 'ml');
+  assert.equal(normalizeLanguageCode('Malayalam'), 'ml');
+
+  // Hindi + English + Tamil -> verified Hindi selected over English & Tamil
+  const hiEnTa = evaluateStreamItem({
+    name: 'Torrentio 1080p',
+    title: 'RRR 2022 1080p WEB-DL',
+    infoHash: '1111111111111111111111111111111111111111',
+    fileIdx: 0,
+    audioTracks: [
+      { index: 0, language: 'eng', label: 'English', isDefault: true },
+      { index: 1, language: 'tam', label: 'Tamil', isDefault: false },
+      { index: 2, language: 'hin', label: 'Hindi', isDefault: false },
+    ],
+    _liveSeeders: 42,
+  });
+  assert.equal(hiEnTa.accepted, true);
+  assert.equal(hiEnTa.audioVerification, 'verified_hindi');
+  assert.equal(hiEnTa.lang?.selectedTrack?.index, 2);
+  assert.equal(hiEnTa.lang?.selectedTrack?.languageCode, 'hi');
+  assert.deepEqual(hiEnTa.stream?.languages, ['hi', 'en', 'ta']);
+
+  // Pure Tamil/Telugu/Kannada/Malayalam release (no Hindi) preserves verified original language
+  const tamOnly = evaluateStreamItem({
+    name: 'Peerflix 1080p',
+    title: 'Jailer 2023 1080p',
+    url: 'https://cdn.example.com/jailer-ta.mp4',
+    languages: ['tam', 'tel'],
+  });
+  assert.equal(tamOnly.accepted, true);
+  assert.equal(tamOnly.audioVerification, 'verified_non_hindi');
+  assert.deepEqual(tamOnly.stream?.languages, ['ta', 'te']);
+  assert.equal(tamOnly.lang?.selectedTrack?.languageCode, 'ta');
+
+  // Movie without Hindi in filename and zero metadata -> retained as Unknown (never dropped)
+  const unknownMovie = evaluateStreamItem({
+    name: 'Pengu Direct',
+    title: 'Inception (2010) 1080p',
+    url: 'https://cdn.example.com/inception-1080.mp4',
+    behaviorHints: { filename: 'Inception.2010.1080p.mkv' },
+  });
+  assert.equal(unknownMovie.accepted, true);
+  assert.equal(unknownMovie.audioVerification, 'unverified');
+  assert.equal(unknownMovie.lang?.label, 'Unknown');
+  assert.equal(unknownMovie.lang?.selectedTrack, null);
+  assert.equal(unknownMovie.stream?.languages, undefined);
+
+  // Dead 0-seeder vs healthy magnet vs direct HTTP fallback ordering
+  const rankedFallback = filterAndRankStreams([
+    {
+      name: 'Dead Magnet',
+      title: 'Movie Hindi 1080p',
+      infoHash: '2222222222222222222222222222222222222222',
+      fileIdx: 0,
+      languages: ['hi'],
+      _liveSeeders: 0,
+    },
+    {
+      name: 'Healthy Magnet',
+      title: 'Movie Unknown 1080p',
+      infoHash: '3333333333333333333333333333333333333333',
+      fileIdx: 0,
+      _liveSeeders: 85,
+    },
+    {
+      name: 'Healthy Direct MP4',
+      title: 'Movie Unknown 1080p',
+      url: 'https://cdn.example.com/movie-1080.mp4',
+    },
+  ]);
+  assert.equal(rankedFallback.length, 3);
+  assert.equal(rankedFallback[2].infoHash, '2222222222222222222222222222222222222222');
+});
+
+test('Part H series matrix: matches S1E1, 1x01, Season 1 Episode 01, nested folders, and rejects missing episodes', () => {
+  // S1E1 and 1x01
+  const s1e1 = verifyTorrentFileSelection(
+    [
+      { index: 0, path: 'Show.S1E2.720p.mkv', length: 900000000 },
+      { index: 1, path: 'Show.S1E1.1080p.mkv', length: 1400000000 },
+    ],
+    null,
+    { type: 'series', id: 'tt4574334:1:1' }
+  );
+  assert.equal(s1e1.verified, true);
+  assert.equal(s1e1.fileIdx, 1);
+
+  const oneX = verifyTorrentFileSelection(
+    [
+      { index: 0, path: 'Mirzapur.1x02.mkv', length: 800000000 },
+      { index: 1, path: 'Mirzapur.1x01.mkv', length: 850000000 },
+    ],
+    0,
+    { type: 'series', id: 'tt6473300:1:1' }
+  );
+  assert.equal(oneX.verified, true);
+  assert.equal(oneX.corrected, true);
+  assert.equal(oneX.fileIdx, 1);
+
+  // "Season 1 Episode 01" inline and nested "Season 01/Disc 1/01 - Pilot.mkv"
+  const inlineSeasonEp = verifyTorrentFileSelection(
+    [
+      { index: 0, path: 'Season 1 Episode 02.mkv', length: 700000000 },
+      { index: 1, path: 'Season 1 Episode 01.mkv', length: 750000000 },
+    ],
+    null,
+    { type: 'series', id: 'tt6473300:1:1' }
+  );
+  assert.equal(inlineSeasonEp.verified, true);
+  assert.equal(inlineSeasonEp.fileIdx, 1);
+
+  const nestedDiscPack = verifyTorrentFileSelection(
+    [
+      { index: 0, path: 'Season 01/Disc 1/01 - Pilot.mkv', length: 1100000000 },
+      { index: 1, path: 'Season 01/Disc 1/02 - Second.mkv', length: 1200000000 },
+    ],
+    1,
+    { type: 'series', id: 'tt6473300:1:1' }
+  );
+  assert.equal(nestedDiscPack.verified, true);
+  assert.equal(nestedDiscPack.corrected, true);
+  assert.equal(nestedDiscPack.fileIdx, 0);
+
+  // Missing episode inside multi-episode or explicit-episode torrent MUST reject cleanly (never play wrong episode)
+  const missingFromPack = verifyTorrentFileSelection(
+    [
+      { index: 0, path: 'Show.S01E01.1080p.mkv', length: 1000000000 },
+      { index: 1, path: 'Show.S01E02.1080p.mkv', length: 1000000000 },
+    ],
+    0,
+    { type: 'series', id: 'tt4574334:1:9' }
+  );
+  assert.equal(missingFromPack.verified, false);
+  assert.equal(missingFromPack.reason, 'requested_episode_not_found');
+
+  const wrongSingleEpEval = evaluateStreamItem(
+    {
+      name: 'Torrentio Ep',
+      title: 'Mirzapur S01E03 1080p Hindi',
+      infoHash: '4444444444444444444444444444444444444444',
+      fileIdx: 0,
+      torrentFiles: [{ index: 0, path: 'Mirzapur.S01E03.1080p.mkv', length: 1200000000 }],
+    },
+    { type: 'series', id: 'tt6473300:1:1' }
+  );
+  assert.equal(wrongSingleEpEval.accepted, false);
+  assert.equal(wrongSingleEpEval.reason, 'requested_episode_not_found');
+
+  // Series episode with Hindi + English verified tracks selects Hindi
+  const epMultiAudio = evaluateStreamItem(
+    {
+      name: 'Peerflix Series',
+      title: 'Stranger Things S01E01 1080p',
+      infoHash: '5555555555555555555555555555555555555555',
+      fileIdx: 0,
+      torrentFiles: [
+        { index: 0, path: 'Season 01/Stranger.Things.S01E01.1080p.mkv', length: 1500000000 },
+        { index: 1, path: 'Season 01/Stranger.Things.S01E02.1080p.mkv', length: 1500000000 },
+      ],
+      audioTracks: [
+        { index: 0, language: 'eng', isDefault: true },
+        { index: 1, language: 'hin', isDefault: false },
+      ],
+    },
+    { type: 'series', id: 'tt4574334:1:1' }
+  );
+  assert.equal(epMultiAudio.accepted, true);
+  assert.equal(epMultiAudio.selectedFileIdx, 0);
+  assert.equal(epMultiAudio.audioVerification, 'verified_hindi');
+  assert.deepEqual(epMultiAudio.stream?.languages, ['hi', 'en']);
+});
+

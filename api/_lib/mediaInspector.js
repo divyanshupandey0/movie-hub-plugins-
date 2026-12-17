@@ -166,10 +166,31 @@ function matchesEpisodePath(filePath, season, episode) {
   );
   if (xRegex.test(filePath)) return true;
 
-  // Fallback for "Season 1/01 - Title.mkv" or "S01/E01.mkv"
+  // "Season 1 Episode 01", "Season 01 Ep 1", or nested "Season 1/Disc 1/01 - Title.mkv"
+  const inlineSeasonEpisodeRegex = new RegExp(
+    `(?:^|[^a-z0-9])(?:season|series)[\\s._-]*0*${season}[\\s._-]+(?:ep?(?:isode)?)[\\s._-]*0*${episode}(?:[^0-9]|$)`,
+    'i'
+  );
+  if (inlineSeasonEpisodeRegex.test(filePath)) return true;
+
+  const baseName = filePath.split(/[\\/]/).pop() || filePath;
+  const cleanBaseName = baseName
+    .replace(/(?:ddp?|aac|ac3|dts)?\s*[257]\.[01]/gi, '')
+    .replace(/[xh]\.?26[45]/gi, '');
+
   const folderSeasonRegex = new RegExp(`(?:season[\\s._-]*0*${season}|s0*${season})[\\\\/]`, 'i');
-  const epOnlyRegex = new RegExp(`(?:^|[\\\\/\\s._-])(?:e|ep)?0*${episode}(?:[^0-9]|$)`, 'i');
-  if (folderSeasonRegex.test(filePath) && epOnlyRegex.test(filePath)) {
+  const epOnlyRegex = new RegExp(`(?:^|[\\s._-])(?:ep?(?:isode)?[\\s._-]*)?0*${episode}(?:[^0-9]|$)`, 'i');
+  if (folderSeasonRegex.test(filePath) && epOnlyRegex.test(cleanBaseName)) {
+    return true;
+  }
+
+  // Fallback for single-season torrents without season prefix (e.g. "Episode 01.mkv", "EP01.mkv")
+  const hasOtherSeasonMarker = /(?:^|[^a-z0-9])(?:s\d+|season[\s._-]*\d+)/i.test(filePath);
+  const explicitEpRegex = new RegExp(
+    `(?:^|[\\\\/\\s._-])(?:ep?(?:isode)?)[\\s._-]*0*${episode}(?:[^0-9]|$)`,
+    'i'
+  );
+  if (!hasOtherSeasonMarker && explicitEpRegex.test(filePath)) {
     return true;
   }
 
@@ -177,8 +198,23 @@ function matchesEpisodePath(filePath, season, episode) {
 }
 
 /**
+ * Detects whether a video filename explicitly specifies a season/episode identifier.
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function hasExplicitEpisodeMarker(filePath) {
+  return (
+    /(?:^|[^a-z0-9])s\d{1,3}[\s._-]*e\d{1,4}(?:[^0-9]|$)/i.test(filePath) ||
+    /(?:^|[^a-z0-9])\d{1,2}x\d{1,4}(?:[^0-9]|$)/i.test(filePath) ||
+    /(?:^|[^a-z0-9])(?:season|series)[\s._-]*\d{1,3}[\s._/\\-]+(?:ep?(?:isode)?[\s._-]*)?\d{1,4}(?:[^0-9]|$)/i.test(filePath) ||
+    /(?:^|[\\/\s._-])(?:ep?(?:isode)?)[\s._-]*\d{1,4}(?:[^0-9]|$)/i.test(filePath)
+  );
+}
+
+/**
  * Verifies `fileIdx` against the actual torrent `files` list and requested media ID.
  * Automatically repairs missing, out-of-range, non-video, trailer/sample, or wrong-episode `fileIdx`.
+ * Never silently falls back to a different episode when the requested episode is missing.
  * @param {Array<{ index: number, path: string, length: number }>} files
  * @param {number | null} requestedFileIdx
  * @param {{ type?: string, id?: string }} [context]
@@ -223,17 +259,48 @@ export function verifyTorrentFileSelection(files, requestedFileIdx, context = {}
   const featureVideoFiles = videoFiles.filter((f) => !NON_FEATURE_PATTERN.test(f.path));
   const candidateVideos = featureVideoFiles.length > 0 ? featureVideoFiles : videoFiles;
 
+  if (candidateVideos.length === 0) {
+    return {
+      verified: false,
+      corrected: false,
+      fileIdx: requestedFileIdx ?? null,
+      selectedPath: null,
+      selectedLength: null,
+      totalFiles: files.length,
+      reason: 'no_video_files_in_torrent',
+    };
+  }
+
+  const epMatches =
+    season !== null && episode !== null
+      ? candidateVideos.filter((v) => matchesEpisodePath(v.path, season, episode))
+      : [];
+
+  // Never silently play a wrong episode when the requested episode cannot be found
+  const missingRequestedEpisode =
+    season !== null &&
+    episode !== null &&
+    epMatches.length === 0 &&
+    (candidateVideos.length > 1 || hasExplicitEpisodeMarker(candidateVideos[0].path));
+
+  if (missingRequestedEpisode) {
+    return {
+      verified: false,
+      corrected: false,
+      fileIdx: null,
+      selectedPath: null,
+      selectedLength: null,
+      totalFiles: files.length,
+      reason: 'requested_episode_not_found',
+    };
+  }
+
   const isValidSelection = (file) => {
     if (!file) return false;
     if (!VIDEO_EXT_PATTERN.test(file.path)) return false;
     if (NON_FEATURE_PATTERN.test(file.path) && featureVideoFiles.length > 0) return false;
-    if (season !== null && episode !== null) {
-      const hasAnyEpisodeMatch = candidateVideos.some((v) =>
-        matchesEpisodePath(v.path, season, episode)
-      );
-      if (hasAnyEpisodeMatch && !matchesEpisodePath(file.path, season, episode)) {
-        return false;
-      }
+    if (season !== null && episode !== null && epMatches.length > 0) {
+      return matchesEpisodePath(file.path, season, episode);
     }
     return true;
   };
@@ -258,30 +325,10 @@ export function verifyTorrentFileSelection(files, requestedFileIdx, context = {}
     }
   }
 
-  // Missing, non-video, trailer/sample, or wrong-episode fileIdx -> resolve correct file
-  if (candidateVideos.length === 0) {
-    return {
-      verified: false,
-      corrected: false,
-      fileIdx: requestedFileIdx ?? null,
-      selectedPath: null,
-      selectedLength: null,
-      totalFiles: files.length,
-      reason: 'no_video_files_in_torrent',
-    };
-  }
-
   let bestFile = null;
-  if (season !== null && episode !== null) {
-    const epMatches = candidateVideos.filter((v) =>
-      matchesEpisodePath(v.path, season, episode)
-    );
-    if (epMatches.length > 0) {
-      bestFile = epMatches.sort((a, b) => b.length - a.length)[0];
-    }
-  }
-
-  if (!bestFile) {
+  if (epMatches.length > 0) {
+    bestFile = [...epMatches].sort((a, b) => b.length - a.length)[0];
+  } else {
     bestFile = [...candidateVideos].sort((a, b) => b.length - a.length)[0];
   }
 
@@ -382,7 +429,8 @@ export function parseMp4AudioTracks(buf, normalizeLang) {
         size = end - offset;
       }
 
-      if (size < headerLen || offset + size > end + 4096) break;
+      const isContainerBox = type === 'moov' || type === 'trak' || type === 'mdia';
+      if (size < headerLen || (!isContainerBox && offset + size > end + 4096)) break;
       const boxEnd = Math.min(end, offset + size);
       const payloadStart = offset + headerLen;
 

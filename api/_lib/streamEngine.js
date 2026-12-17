@@ -646,24 +646,32 @@ export function analyzeAudioLanguage(stream) {
     };
   }
 
-  // No structured audio tracks — inspect title/description ONLY as an unverified hint
-  // (never use behaviorHints.filename or 🇮🇳 flag alone to claim Hindi).
+  // No structured audio tracks — inspect title/description and filename ONLY as an unverified Hindi candidate
+  // (never claim verified audio or emit `stream.languages` from filename/title alone).
+  const hindiHintPattern =
+    /(?:^|[^a-z0-9])(hindi|hin|hi-in|hin-in|hi-deva|hi-latn|hindustani)(?:[^a-z0-9]|$)|hindi(?:ddp|dd|aac|ac3|\+|5\.1)|(?:\[|\(|\+\s*|\/\s*)hi(?:\]|\)|\s*\+|\s*\/)|हिंदी|हिन्दी/i;
   const titleText = getStreamTitleText(stream);
-  const hasUnverifiedHindiHint =
-    /(?:^|[^a-z0-9])(hindi|hin|hi-in|hin-in|hi-deva|hi-latn|hindustani)(?:[^a-z0-9]|$)|hindi(?:ddp|dd|aac|ac3|\+|5\.1)|(?:\[|\(|\+\s*|\/\s*)hi(?:\]|\)|\s*\+|\s*\/)|हिंदी|हिन्दी/i.test(
-      titleText
-    );
+  const filenameText =
+    typeof stream?.behaviorHints?.filename === 'string'
+      ? stream.behaviorHints.filename
+      : '';
+  const hasUnverifiedTitleHindi = hindiHintPattern.test(titleText);
+  const hasUnverifiedFilenameHindi = !hasUnverifiedTitleHindi && hindiHintPattern.test(filenameText);
 
-  if (hasUnverifiedHindiHint) {
+  if (hasUnverifiedTitleHindi || hasUnverifiedFilenameHindi) {
     return {
       matched: true,
       verified: false,
       priority: 2,
-      label: 'Unknown (Title mentions Hindi — unverified)',
+      label: hasUnverifiedTitleHindi
+        ? 'Hindi candidate (unverified — title)'
+        : 'Hindi candidate (unverified — filename)',
       languageCodes: [],
       tracks: [],
       selectedTrack: null,
-      selectionReason: 'unverified_title_hint',
+      selectionReason: hasUnverifiedTitleHindi
+        ? 'unverified_title_hint'
+        : 'unverified_filename_hint',
     };
   }
 
@@ -867,6 +875,13 @@ export function evaluateStreamItem(item, context = {}) {
 
   if (infoHash && torrentFiles && torrentFiles.length > 0) {
     fileVerification = verifyTorrentFileSelection(torrentFiles, rawFileIdx, context);
+    if (
+      !fileVerification.verified &&
+      (fileVerification.reason === 'requested_episode_not_found' ||
+        fileVerification.reason === 'no_video_files_in_torrent')
+    ) {
+      return { accepted: false, reason: fileVerification.reason, resInfo, fileVerification };
+    }
     if (fileVerification.verified && fileVerification.fileIdx !== null) {
       selectedFileIdx = fileVerification.fileIdx;
     }
@@ -919,13 +934,13 @@ export function evaluateStreamItem(item, context = {}) {
     Boolean(url && /\/signin\.mp4(?:$|\?)/i.test(url)) ||
     /you must sign in|sign in required|login required/i.test(`${baseName} ${rawTitle}`);
   const isCamOrTelesync =
-    /(?:^|[^a-z0-9])(cam|camrip|hdcam|hdts|telesync|telecine|ts)(?:[^a-z0-9]|$)/i.test(
+    /(?:^|[^a-z0-9.])(cam|camrip|hdcam|hdts|telesync|telecine|ts)(?=$|[^a-z0-9])/i.test(
       `${baseName} ${rawTitle} ${item.behaviorHints?.filename || ''}`
     );
 
   const missingFileIdxPenalty = infoHash && selectedFileIdx === null ? -40000 : 0;
   const authWallPenalty = isAuthWallPlaceholder ? -400000 : 0;
-  const camPenalty = isCamOrTelesync ? -25000 : 0;
+  const camPenalty = isCamOrTelesync ? -105000 : 0;
   const transportBonus = url ? 15000 : infoHash ? 1000 : 0;
   const score =
     lang.priority * 100000 +
@@ -951,8 +966,10 @@ export function evaluateStreamItem(item, context = {}) {
     // Unverified upstream stream: label honestly without erasing release language text from title/description
     // and never emit `stream.languages` unless container tracks are verified.
     const hasAudioClaim =
+      lang.selectionReason === 'unverified_title_hint' ||
+      lang.selectionReason === 'unverified_filename_hint' ||
       /hindi|hin|\[hi\]|\(hi\)|dual[\s._-]*audio|multi[\s._-]*(?:audio|lang(?:uage)?)|🇮🇳|हिंदी|हिन्दी/i.test(
-        `${baseName} ${rawTitle}`
+        `${baseName} ${rawTitle} ${item.behaviorHints?.filename || ''}`
       );
     if (hasAudioClaim && !/^\[Audio: Unverified\]/i.test(rawTitle)) {
       finalTitle = `[Audio: Unverified] ${rawTitle}`;
@@ -2082,8 +2099,8 @@ export async function resolveStreams({
   const effectiveVerifyPeers =
     verifyPeers !== undefined ? Boolean(verifyPeers) : verifyTorrents && fetchImpl === undefined;
   // Default to enabled for real runtime calls; opt-in when unit tests supply custom mock fetchImpl
-  const cacheEnabled =
-    !bypassCache && (useCache !== undefined ? Boolean(useCache) : fetchImpl === undefined);
+  const shouldWriteCache = useCache !== undefined ? Boolean(useCache) : fetchImpl === undefined;
+  const cacheEnabled = !bypassCache && shouldWriteCache;
 
   const cacheKey = `${sources.join(',')}|${type}|${id}|v=${verifyTorrents ? 1 : 0}|p=${probeMediaUrls ? 1 : 0}|vp=${effectiveVerifyPeers ? 1 : 0}`;
 
@@ -2176,7 +2193,7 @@ export async function resolveStreams({
     fetchImpl: effectiveFetch,
   })
     .then((result) => {
-      if (cacheEnabled) {
+      if (shouldWriteCache) {
         writeResponseCache(cacheKey, result);
       }
       return result;
