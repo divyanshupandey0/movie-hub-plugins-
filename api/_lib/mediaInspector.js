@@ -317,11 +317,15 @@ export function parseHlsAudioTracks(m3u8Text, normalizeLang) {
     if (!line.startsWith('#EXT-X-MEDIA:')) continue;
     if (!/TYPE=AUDIO/i.test(line)) continue;
 
-    const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
-    const nameMatch = line.match(/NAME="([^"]+)"/i);
+    const langMatch = line.match(/LANGUAGE=(?:"([^"]+)"|'([^']+)'|([^,\s]+))/i);
+    const nameMatch = line.match(/NAME=(?:"([^"]+)"|'([^']+)'|([^,\s]+))/i);
     const defaultMatch = line.match(/DEFAULT=(YES|NO)/i);
 
-    const rawLanguage = (langMatch?.[1] || nameMatch?.[1] || '').trim();
+    const parsedLang = (langMatch?.[1] || langMatch?.[2] || langMatch?.[3] || '').trim();
+    const parsedName = (nameMatch?.[1] || nameMatch?.[2] || nameMatch?.[3] || '').trim();
+    const normalizedFromLang = parsedLang ? normalizeLang(parsedLang) : 'und';
+    const rawLanguage =
+      normalizedFromLang !== 'und' ? parsedLang : parsedName || parsedLang;
     if (!rawLanguage) continue;
 
     const languageCode = normalizeLang(rawLanguage);
@@ -329,7 +333,7 @@ export function parseHlsAudioTracks(m3u8Text, normalizeLang) {
       index: tracks.length,
       rawLanguage,
       languageCode,
-      label: (nameMatch?.[1] || rawLanguage).trim(),
+      label: parsedName || rawLanguage,
       isDefault: defaultMatch ? defaultMatch[1].toUpperCase() === 'YES' : tracks.length === 0,
     });
   }
@@ -530,8 +534,30 @@ export function parseMkvAudioTracks(buf, normalizeLang) {
       }
 
       if (trackType === 2) {
-        const rawLanguage = languageBcp47 || language || 'und';
-        const languageCode = normalizeLang(rawLanguage);
+        const tagLanguage = languageBcp47 || language;
+        const normalizedTag = tagLanguage ? normalizeLang(tagLanguage) : 'und';
+        let rawLanguage = normalizedTag !== 'und' ? tagLanguage : 'und';
+        let languageCode = normalizedTag;
+
+        // Many Hindi MKV releases omit EBML Language ('und') and label audio in TrackEntry.Name
+        if (languageCode === 'und' && name) {
+          const nameCode = normalizeLang(name);
+          if (nameCode !== 'und') {
+            rawLanguage = name;
+            languageCode = nameCode;
+          } else {
+            const tokens = name.split(/[\s,;/|+()[\]]+/).filter(Boolean);
+            for (const token of tokens) {
+              const tokenCode = normalizeLang(token);
+              if (tokenCode !== 'und') {
+                rawLanguage = token;
+                languageCode = tokenCode;
+                break;
+              }
+            }
+          }
+        }
+
         audioTracks.push({
           index: audioTracks.length,
           rawLanguage,
@@ -894,10 +920,10 @@ export async function scrapeTorrentPeersBatchUdp(infoHashes, options = {}) {
   const timeoutMs =
     typeof options.timeoutMs === 'number' && options.timeoutMs > 0
       ? options.timeoutMs
-      : 950;
+      : 1400;
   const trackers = Array.isArray(options.trackers) && options.trackers.length > 0
     ? options.trackers
-    : DEFAULT_UDP_SCRAPE_TRACKERS.slice(0, 2);
+    : DEFAULT_UDP_SCRAPE_TRACKERS;
 
   try {
     const settledMaps = await Promise.all(

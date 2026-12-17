@@ -202,7 +202,11 @@ test('normalizeLanguageCode normalizes Hindi and ISO-639 codes consistently', ()
   assert.equal(normalizeLanguageCode('hin'), 'hi');
   assert.equal(normalizeLanguageCode('hi-IN'), 'hi');
   assert.equal(normalizeLanguageCode('hin_IN'), 'hi');
+  assert.equal(normalizeLanguageCode('hi-Deva'), 'hi');
+  assert.equal(normalizeLanguageCode('hi-Latn'), 'hi');
   assert.equal(normalizeLanguageCode('Hindi'), 'hi');
+  assert.equal(normalizeLanguageCode('Hindi (India)'), 'hi');
+  assert.equal(normalizeLanguageCode('Hindi [hin]'), 'hi');
   assert.equal(normalizeLanguageCode('हिंदी'), 'hi');
   assert.equal(normalizeLanguageCode('हिन्दी'), 'hi');
   assert.equal(normalizeLanguageCode('eng'), 'en');
@@ -344,7 +348,8 @@ test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip fals
   assert.equal(/hindi|🇮🇳/i.test(sample2.stream?.title || ''), false);
   assert.match(sample2.stream?.title || '', /Verified Audio: EN · Original/);
 
-  // Sample 3: Raw Torrentio infoHash stream with filename claiming Hindi, ZERO verified audio metadata -> unverified & non-deceptive
+  // Sample 3: Raw Torrentio infoHash stream with filename claiming Hindi, ZERO verified audio metadata
+  // Must NOT claim verified Hindi (`languages` omitted), while preserving original title text for discovery
   const sample3 = evaluateStreamItem({
     name: 'Torrentio 1080p',
     title: 'RRR (2022) DUAL (Hindi Telugu) 1080p\n🇮🇳',
@@ -359,7 +364,104 @@ test('three Hindi/Multi-Audio sample scenarios expose verified Hindi, strip fals
   assert.equal(sample3.stream?.languages, undefined);
   assert.equal('audioTracksVerified' in (sample3.stream?.behaviorHints ?? {}), false);
   assert.match(sample3.stream?.title || '', /^\[Audio: Unverified\]/);
-  assert.equal(/hindi|🇮🇳|Audio-Unverified/i.test(sample3.stream?.title || ''), false);
+  assert.match(sample3.stream?.title || '', /Hindi/);
+});
+
+test('handles Hindi-only, English-only, Hindi+English multi-audio, delimited language strings, MKV Name fallback, UHD-mastered 1080p, and non-Hindi filenames', () => {
+  // 1. Hindi-only MKV where EBML Language='und' but container TrackEntry.Name='Hindi DDP 5.1'
+  const mkvHindiNameOnly = buildSampleMkvTracks([
+    { type: 1, lang: 'und', name: 'Video HEVC', flagDefault: 1 },
+    { type: 2, lang: 'und', name: 'Hindi DDP 5.1', flagDefault: 1 },
+  ]);
+  const parsedMkvHi = parseMkvAudioTracks(mkvHindiNameOnly, normalizeLanguageCode);
+  assert.equal(parsedMkvHi.length, 1);
+  assert.equal(parsedMkvHi[0].languageCode, 'hi');
+
+  const hindiOnlyEval = evaluateStreamItem({
+    name: 'Torrentio 1080p',
+    title: 'Jawan (2023) 1080p NF WEB-DL',
+    infoHash: '1630dbdd89f1f86778e5753826f9a0d25d1a14d9',
+    fileIdx: 0,
+    probedAudioTracks: parsedMkvHi,
+  });
+  assert.equal(hindiOnlyEval.accepted, true);
+  assert.equal(hindiOnlyEval.audioVerification, 'verified_hindi');
+  assert.deepEqual(hindiOnlyEval.stream?.languages, ['hi']);
+  assert.equal(hindiOnlyEval.lang?.selectedTrack?.index, 0);
+
+  // 2. English-only file (non-Hindi filename accepted cleanly, uses original EN audio)
+  const enOnlyEval = evaluateStreamItem({
+    name: 'Torrentio 1080p',
+    title: 'Oppenheimer (2023) 1080p BluRay',
+    infoHash: '491aa0e19cbdb03b100961db82315c08643a6139',
+    fileIdx: 1,
+    audioTracks: [{ index: 0, language: 'eng', label: 'English DTS-HD', isDefault: true }],
+    behaviorHints: { filename: 'Oppenheimer.2023.1080p.BluRay.x264-GalaxyRG.mkv' },
+  });
+  assert.equal(enOnlyEval.accepted, true);
+  assert.equal(enOnlyEval.audioVerification, 'verified_non_hindi');
+  assert.deepEqual(enOnlyEval.stream?.languages, ['en']);
+  assert.equal(enOnlyEval.lang?.selectedTrack?.languageCode, 'en');
+
+  // 3. Hindi + English multi-audio via comma-delimited `language` & Media3 `kind: 'main'` tracks
+  const tracksMain = extractAudioTracks({
+    tracks: [
+      { type: 'audio', kind: 'main', locale: 'en-US', name: 'English Original' },
+      { type: 'audio', kind: 'translation', iso639_2: 'hin', name: 'Hindi Dub' },
+    ],
+  });
+  assert.deepEqual(
+    tracksMain.map((t) => t.languageCode),
+    ['en', 'hi']
+  );
+  const multiLangStringEval = evaluateStreamItem({
+    name: 'Direct 1080p',
+    title: 'RRR (2022) 1080p WEB-DL',
+    url: 'https://cdn.example.com/rrr-1080.mp4',
+    language: 'en, hin',
+  });
+  assert.equal(multiLangStringEval.accepted, true);
+  assert.equal(multiLangStringEval.audioVerification, 'verified_hindi');
+  assert.deepEqual(multiLangStringEval.stream?.languages, ['hi', 'en']);
+  assert.equal(multiLangStringEval.lang?.selectedTrack?.languageCode, 'hi');
+
+  // 4. Never rejects 1080p Hindi releases mastered from UHD/4K sources
+  assert.deepEqual(
+    parseResolution({
+      name: 'Torrentio\n1080p',
+      title: 'RRR (2022) (1080p Hybrid WEB-DL x265 Multi5 Telugu Malayalam Tamil Kannada Hindi)',
+      behaviorHints: {
+        filename: 'RRR (2022) (1080p Hybrid UHD WEB-DL x265 Multi5).mkv',
+      },
+    }),
+    { height: 1080, label: '1080p', allowed: true }
+  );
+
+  // 5. Demotes PenguPlay auth-wall and CAM/TS below clean 1080p WEB-DL Hindi streams
+  const ranked = filterAndRankStreams([
+    {
+      name: 'PenguPlay',
+      title: 'You must sign in',
+      url: 'https://pengu.uk/signin.mp4',
+    },
+    {
+      name: 'Torrentio TeleSync',
+      title: 'Jawan 2023 1080p Hindi HDTS\n👤 27 💾 2.5 GB',
+      infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      fileIdx: 0,
+      _liveSeeders: 27,
+    },
+    {
+      name: 'Torrentio 1080p',
+      title: 'Jawan 2023 1080p Hindi NF WEB-DL\n👤 25 💾 3.1 GB',
+      infoHash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      fileIdx: 0,
+      _liveSeeders: 25,
+    },
+  ]);
+  assert.equal(ranked.length, 3);
+  assert.equal(ranked[0].infoHash, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+  assert.equal(ranked[2].url, 'https://pengu.uk/signin.mp4');
 });
 
 test('normalizeFileIdx handles zero, positive ints, numeric strings, and invalid values cleanly', () => {

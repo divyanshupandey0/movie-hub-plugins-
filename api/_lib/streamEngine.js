@@ -58,7 +58,10 @@ const LANGUAGE_ALIASES = new Map([
   ['hin', 'hi'],
   ['hi-in', 'hi'],
   ['hin-in', 'hi'],
+  ['hi-latn', 'hi'],
+  ['hi-deva', 'hi'],
   ['hindi', 'hi'],
+  ['hindustani', 'hi'],
   ['हिंदी', 'hi'],
   ['हिन्दी', 'hi'],
   ['en', 'en'],
@@ -144,11 +147,51 @@ export function normalizeLanguageCode(rawCode) {
     return LANGUAGE_ALIASES.get(baseSubtag);
   }
 
+  // Handle parenthesized/bracketed tags like "Hindi (India)", "Hindi [hin]", or ISO strings
+  const words = cleaned.split(/[\s()[\]:;,/+|]+/).filter(Boolean);
+  if (words.length > 1) {
+    for (const word of words) {
+      const candidate = LANGUAGE_ALIASES.get(word) ?? LANGUAGE_ALIASES.get(word.split('-')[0]);
+      if (candidate && candidate !== 'und') {
+        return candidate;
+      }
+    }
+  }
+
   if (/^[a-z]{2,3}$/.test(baseSubtag)) {
     return baseSubtag;
   }
 
   return 'und';
+}
+
+/**
+ * Splits structured multi-language strings such as `"hi, en"` or `"Hindi / English"` into unique tokens.
+ * @param {unknown} rawValue
+ * @returns {Array<{ raw: string, code: string }>}
+ */
+function parseStructuredLanguageList(rawValue) {
+  if (typeof rawValue !== 'string') return [];
+  const trimmed = rawValue.trim();
+  if (!trimmed) return [];
+
+  const direct = normalizeLanguageCode(trimmed);
+  if (!/[,/|+]/.test(trimmed)) {
+    return direct !== 'und' ? [{ raw: trimmed, code: direct }] : [];
+  }
+
+  const out = [];
+  const seenCodes = new Set();
+  for (const segment of trimmed.split(/[,/|+\s]+/)) {
+    const cleanedSeg = segment.replace(/^[([{]+|[)\]}]+$/g, '').trim();
+    if (!cleanedSeg) continue;
+    const code = normalizeLanguageCode(cleanedSeg);
+    if (code !== 'und' && !seenCodes.has(code)) {
+      seenCodes.add(code);
+      out.push({ raw: cleanedSeg, code });
+    }
+  }
+  return out;
 }
 
 /**
@@ -162,17 +205,27 @@ export function extractAudioTracks(stream) {
 
   const tracks = [];
 
+  const AUDIO_TRACK_KINDS = new Set(['audio', 'main', 'alternative', 'translation', 'dub']);
+
   const structuredTrackLists = [
     Array.isArray(stream.probedAudioTracks) ? stream.probedAudioTracks : null,
     Array.isArray(stream.audioTracks) ? stream.audioTracks : null,
     Array.isArray(stream.tracks)
-      ? stream.tracks.filter(
-          (t) =>
-            t &&
-            typeof t === 'object' &&
-            (!t.type || String(t.type).toLowerCase() === 'audio') &&
-            (!t.kind || String(t.kind).toLowerCase() === 'audio')
-        )
+      ? stream.tracks.filter((t) => {
+          if (!t || typeof t !== 'object') return false;
+          const tType = t.type !== undefined ? String(t.type).toLowerCase() : '';
+          const codecType =
+            t.codec_type !== undefined ? String(t.codec_type).toLowerCase() : '';
+          const trackType =
+            t.trackType !== undefined ? String(t.trackType).toLowerCase() : '';
+          const kind = t.kind !== undefined ? String(t.kind).toLowerCase() : '';
+          const isAudioType =
+            (!tType || tType === 'audio' || tType === '2') &&
+            (!codecType || codecType === 'audio') &&
+            (!trackType || trackType === 'audio');
+          const isAllowedKind = !kind || AUDIO_TRACK_KINDS.has(kind);
+          return isAudioType && isAllowedKind;
+        })
       : null,
     Array.isArray(stream.mediaInfo?.audio) ? stream.mediaInfo.audio : null,
   ].filter(Boolean);
@@ -193,10 +246,16 @@ export function extractAudioTracks(stream) {
         const rawLang =
           entry.language ??
           entry.languageCode ??
+          entry.langCode ??
           entry.lang ??
           entry.iso639 ??
+          entry.iso639_1 ??
+          entry.iso639_2 ??
+          entry.bcp47 ??
+          entry.locale ??
           entry.label ??
           entry.title ??
+          entry.name ??
           '';
         const languageCode = normalizeLanguageCode(String(rawLang));
         tracks.push({
@@ -208,7 +267,9 @@ export function extractAudioTracks(stream) {
               ? entry.label.trim()
               : typeof entry.title === 'string' && entry.title.trim()
                 ? entry.title.trim()
-                : languageCode,
+                : typeof entry.name === 'string' && entry.name.trim()
+                  ? entry.name.trim()
+                  : languageCode,
           isDefault: Boolean(entry.isDefault ?? entry.default ?? idx === 0),
         });
       }
@@ -217,31 +278,57 @@ export function extractAudioTracks(stream) {
   }
 
   if (Array.isArray(stream.languages) && stream.languages.length > 0) {
-    stream.languages.forEach((lang, idx) => {
+    stream.languages.forEach((lang) => {
       const rawLang = String(lang ?? '').trim();
       if (!rawLang) return;
-      const languageCode = normalizeLanguageCode(rawLang);
-      tracks.push({
-        index: idx,
-        rawLanguage: rawLang,
-        languageCode,
-        label: rawLang,
-        isDefault: idx === 0,
-      });
+      const parsed = parseStructuredLanguageList(rawLang);
+      if (parsed.length > 0) {
+        for (const token of parsed) {
+          tracks.push({
+            index: tracks.length,
+            rawLanguage: token.raw,
+            languageCode: token.code,
+            label: token.raw,
+            isDefault: tracks.length === 0,
+          });
+        }
+      } else {
+        const languageCode = normalizeLanguageCode(rawLang);
+        tracks.push({
+          index: tracks.length,
+          rawLanguage: rawLang,
+          languageCode,
+          label: rawLang,
+          isDefault: tracks.length === 0,
+        });
+      }
     });
     return tracks;
   }
 
   if (typeof stream.language === 'string' && stream.language.trim().length > 0) {
     const rawLang = stream.language.trim();
-    const languageCode = normalizeLanguageCode(rawLang);
-    tracks.push({
-      index: 0,
-      rawLanguage: rawLang,
-      languageCode,
-      label: rawLang,
-      isDefault: true,
-    });
+    const parsed = parseStructuredLanguageList(rawLang);
+    if (parsed.length > 0) {
+      for (const token of parsed) {
+        tracks.push({
+          index: tracks.length,
+          rawLanguage: token.raw,
+          languageCode: token.code,
+          label: token.raw,
+          isDefault: tracks.length === 0,
+        });
+      }
+    } else {
+      const languageCode = normalizeLanguageCode(rawLang);
+      tracks.push({
+        index: 0,
+        rawLanguage: rawLang,
+        languageCode,
+        label: rawLang,
+        isDefault: true,
+      });
+    }
   }
 
   return tracks;
@@ -563,7 +650,7 @@ export function analyzeAudioLanguage(stream) {
   // (never use behaviorHints.filename or 🇮🇳 flag alone to claim Hindi).
   const titleText = getStreamTitleText(stream);
   const hasUnverifiedHindiHint =
-    /(?:^|[^a-z0-9])(hindi|hin|hi-in|\[hi\]|\(hi\))(?:[^a-z0-9]|$)|हिंदी|हिन्दी/i.test(
+    /(?:^|[^a-z0-9])(hindi|hin|hi-in|hin-in|hi-deva|hi-latn|hindustani)(?:[^a-z0-9]|$)|hindi(?:ddp|dd|aac|ac3|\+|5\.1)|(?:\[|\(|\+\s*|\/\s*)hi(?:\]|\)|\s*\+|\s*\/)|हिंदी|हिन्दी/i.test(
       titleText
     );
 
@@ -610,21 +697,7 @@ export function analyzeAudioLanguage(stream) {
   };
 }
 
-/**
- * Detects video resolution from a stream object and enforces the 1080p ceiling.
- * Rejects 4K (2160p/UHD) and 1440p (2K/QHD). Keeps <=1080p and unknown resolutions.
- * @param {Record<string, any>} stream
- * @returns {{ height: number, label: string, allowed: boolean }}
- */
-export function parseResolution(stream) {
-  const text = getResolutionSearchText(stream);
-
-  if (/(?:^|[^a-z0-9])(2160p|4k|uhd)(?:[^a-z0-9]|$)/i.test(text)) {
-    return { height: 2160, label: '2160p', allowed: false };
-  }
-  if (/(?:^|[^a-z0-9])(1440p|2k|qhd)(?:[^a-z0-9]|$)/i.test(text)) {
-    return { height: 1440, label: '1440p', allowed: false };
-  }
+function matchLowerRes(text) {
   if (/(?:^|[^a-z0-9])(1080p|fhd|full[\s._-]*hd)(?:[^a-z0-9]|$)/i.test(text)) {
     return { height: 1080, label: '1080p', allowed: true };
   }
@@ -637,6 +710,67 @@ export function parseResolution(stream) {
   if (/(?:^|[^a-z0-9])(360p)(?:[^a-z0-9]|$)/i.test(text)) {
     return { height: 360, label: '360p', allowed: true };
   }
+  return null;
+}
+
+function matchHighRes(text) {
+  if (/(?:^|[^a-z0-9])(2160p|4k|uhd)(?:[^a-z0-9]|$)/i.test(text)) {
+    return { height: 2160, label: '2160p', allowed: false };
+  }
+  if (/(?:^|[^a-z0-9])(1440p|2k|qhd)(?:[^a-z0-9]|$)/i.test(text)) {
+    return { height: 1440, label: '1440p', allowed: false };
+  }
+  return null;
+}
+
+/**
+ * Detects video resolution from a stream object and enforces the 1080p ceiling.
+ * Rejects 4K (2160p/UHD) and 1440p (2K/QHD). Preserves 1080p/720p encodes mastered from UHD/4K sources.
+ * @param {Record<string, any>} stream
+ * @returns {{ height: number, label: string, allowed: boolean }}
+ */
+export function parseResolution(stream) {
+  const badgeText = [stream?.name, stream?.quality]
+    .filter((v) => typeof v === 'string' && v.length > 0)
+    .join(' ');
+  const filenameText =
+    typeof stream?.behaviorHints?.filename === 'string'
+      ? stream.behaviorHints.filename
+      : '';
+
+  // 1. Respect explicit target resolution in stream badge (`name`/`quality`) when not 4K/1440p
+  if (badgeText) {
+    const badgeHigh = matchHighRes(badgeText);
+    const badgeLow = matchLowerRes(badgeText);
+    if (badgeHigh && !badgeLow) return badgeHigh;
+    if (badgeLow && !badgeHigh) {
+      // Allow 1080p/720p rips that cite UHD/4K source (e.g., "1080p Hybrid UHD WEB-DL" or "1080p 4K RM")
+      const hasExplicit2160or1440File = /(?:^|[^a-z0-9])(2160p|1440p)(?:[^a-z0-9]|$)/i.test(
+        filenameText
+      );
+      if (!hasExplicit2160or1440File) {
+        return badgeLow;
+      }
+    }
+  }
+
+  // 2. Respect explicit target encode resolution in selected filename (`1080p UHD BluRay` -> 1080p)
+  if (filenameText) {
+    const fileLow = matchLowerRes(filenameText);
+    const hasExplicitHighPixels = /(?:^|[^a-z0-9])(2160p|1440p)(?:[^a-z0-9]|$)/i.test(
+      filenameText
+    );
+    if (fileLow && !hasExplicitHighPixels) {
+      return fileLow;
+    }
+  }
+
+  // 3. Fallback across all metadata fields
+  const text = getResolutionSearchText(stream);
+  const fullHigh = matchHighRes(text);
+  if (fullHigh) return fullHigh;
+  const fullLow = matchLowerRes(text);
+  if (fullLow) return fullLow;
 
   return { height: 0, label: 'Unknown', allowed: true };
 }
@@ -769,15 +903,6 @@ export function evaluateStreamItem(item, context = {}) {
     }
   }
 
-  const missingFileIdxPenalty = infoHash && selectedFileIdx === null ? -40000 : 0;
-  const transportBonus = url ? 15000 : infoHash ? 1000 : 0;
-  const score =
-    lang.priority * 100000 +
-    seederScore +
-    missingFileIdxPenalty +
-    resInfo.height * 10 +
-    transportBonus;
-
   const baseName =
     typeof item.name === 'string' && item.name.trim().length > 0
       ? item.name.trim()
@@ -790,28 +915,47 @@ export function evaluateStreamItem(item, context = {}) {
         ? item.description.trim()
         : `${lang.label} · ${resInfo.label}`;
 
+  const isAuthWallPlaceholder =
+    Boolean(url && /\/signin\.mp4(?:$|\?)/i.test(url)) ||
+    /you must sign in|sign in required|login required/i.test(`${baseName} ${rawTitle}`);
+  const isCamOrTelesync =
+    /(?:^|[^a-z0-9])(cam|camrip|hdcam|hdts|telesync|telecine|ts)(?:[^a-z0-9]|$)/i.test(
+      `${baseName} ${rawTitle} ${item.behaviorHints?.filename || ''}`
+    );
+
+  const missingFileIdxPenalty = infoHash && selectedFileIdx === null ? -40000 : 0;
+  const authWallPenalty = isAuthWallPlaceholder ? -400000 : 0;
+  const camPenalty = isCamOrTelesync ? -25000 : 0;
+  const transportBonus = url ? 15000 : infoHash ? 1000 : 0;
+  const score =
+    lang.priority * 100000 +
+    seederScore +
+    missingFileIdxPenalty +
+    authWallPenalty +
+    camPenalty +
+    resInfo.height * 10 +
+    transportBonus;
+
   let finalName = baseName;
   let finalTitle = rawTitle;
 
   if (hasVerifiedHindi && lang.selectedTrack) {
     finalTitle = `[Verified Audio: HI · Default Track #${lang.selectedTrack.index}] ${rawTitle}`;
   } else if (lang.verified && lang.selectedTrack) {
+    // Verified container tracks PROVE Hindi is NOT present -> strip false Hindi claims
     const cleanTitle = sanitizeUnverifiedAudioClaims(rawTitle);
     const cleanName = sanitizeUnverifiedAudioClaims(baseName);
     finalName = cleanName || baseName;
     finalTitle = `[Verified Audio: ${lang.selectedTrack.languageCode.toUpperCase()} · Original] ${cleanTitle}`;
   } else if (!lang.verified && rawTitle !== `${lang.label} · ${resInfo.label}`) {
-    // Do not expose misleading unverified Hindi / Dual Audio / flag claims as verified Hindi
-    const hasMisleadingClaim =
+    // Unverified upstream stream: label honestly without erasing release language text from title/description
+    // and never emit `stream.languages` unless container tracks are verified.
+    const hasAudioClaim =
       /hindi|hin|\[hi\]|\(hi\)|dual[\s._-]*audio|multi[\s._-]*(?:audio|lang(?:uage)?)|🇮🇳|हिंदी|हिन्दी/i.test(
         `${baseName} ${rawTitle}`
       );
-    if (hasMisleadingClaim) {
-      finalName = sanitizeUnverifiedAudioClaims(baseName) || baseName;
-      const sanitizedTitle = sanitizeUnverifiedAudioClaims(rawTitle);
-      finalTitle = sanitizedTitle
-        ? `[Audio: Unverified] ${sanitizedTitle}`
-        : `[Audio: Unverified] ${resInfo.label}`;
+    if (hasAudioClaim && !/^\[Audio: Unverified\]/i.test(rawTitle)) {
+      finalTitle = `[Audio: Unverified] ${rawTitle}`;
     }
   }
 
@@ -823,7 +967,7 @@ export function evaluateStreamItem(item, context = {}) {
 
   if (typeof item.description === 'string' && item.description.trim().length > 0) {
     stremioStream.description =
-      !lang.verified || (lang.verified && !hasVerifiedHindi)
+      lang.verified && !hasVerifiedHindi
         ? sanitizeUnverifiedAudioClaims(item.description.trim()) || item.description.trim()
         : item.description.trim();
   }
@@ -1091,7 +1235,7 @@ export async function enrichStreamsWithVerification(rawStreams, options = {}) {
     (async () => {
       if (!verifyPeers || hashesForPeerCheck.size === 0) return;
       peerScrapeMap = await scrapeTorrentPeersBatchUdp(Array.from(hashesForPeerCheck), {
-        timeoutMs: Math.min(950, probeTimeoutMs),
+        timeoutMs: Math.max(1400, Math.min(1800, probeTimeoutMs + 300)),
       });
       for (const [hash, peerInfo] of peerScrapeMap.entries()) {
         if (peerInfo.seeders === 0) {
